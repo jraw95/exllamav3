@@ -26,6 +26,9 @@
 #include "quant/pack.cuh"
 #include "quant/reconstruct.cuh"
 #include "quant/fitq2_decode.cuh"
+#if defined(USE_ROCM)
+#include "rocm/fitq2_wmma_rocm.cuh"
+#endif
 #include "quant/hadamard.cuh"
 #include "quant/exl3_gemm.cuh"
 #include "quant/exl3_gemv.cuh"
@@ -91,8 +94,27 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     // parts, whose fp32-accumulate MMA runs at half rate, while RDNA's hgemm goes through the WMMA GEMM
 #if defined(USE_ROCM)
     const bool cuda_only = false;
+    m.attr("HAS_FITQ2_ROCM_WMMA") = true;
+    m.def("fitq2_decode_u8_slice", &fitq2::fitq2_decode_u8_slice,
+          py::arg("streams_or_q"), py::arg("out_u8"), py::arg("code_id"), py::arg("n_offset"));
+    m.def("fitq2_rot_quant_decode", &fitq2::fitq2_rot_quant_decode,
+          py::arg("x"), py::arg("sign_in"), py::arg("xq_hi"), py::arg("xq_lo"), py::arg("xq_8"), py::arg("sx_16"),
+          py::arg("cb_16"), py::arg("cb_8"));
+    m.def("fitq2_gemv_wmma", &fitq2::fitq2_gemv_wmma,
+          py::arg("streams_list"), py::arg("s_row_list"), py::arg("out_signs_list"), py::arg("code_ids"),
+          py::arg("units"), py::arg("xq_hi"), py::arg("xq_lo"), py::arg("xq_8"), py::arg("sx_16"),
+          py::arg("cb_16"), py::arg("cb_8"), py::arg("y_list"), py::arg("a16_flags"),
+          py::arg("parts_buf") = py::none(), py::arg("cnt_buf") = py::none());
+    m.def("fitq2_rot_quant_tile_i8", &fitq2::fitq2_rot_quant_tile_i8,
+          py::arg("x"), py::arg("sign_in"), py::arg("x_tile_i8"), py::arg("sx_row"), py::arg("cs_row"),
+          py::arg("x_hi_tile_i8") = py::none(), py::arg("hb_idx") = py::none());
+    m.def("fitq2_igemm_tiled", &fitq2::fitq2_igemm_tiled,
+          py::arg("w_u8_tile"), py::arg("x_i8_tile"), py::arg("sx_row"), py::arg("cs_row"), py::arg("s_row"),
+          py::arg("out_signs"), py::arg("y_out"), py::arg("unit"), py::arg("centre"),
+          py::arg("x_hi_tile") = py::none(), py::arg("hb_idx") = py::none());
 #else
     const bool cuda_only = true;
+    m.attr("HAS_FITQ2_ROCM_WMMA") = false;
 #endif
     m.attr("HAS_GR_MIX_TILED") = true;          // gr_mix_tiled, gr_mix_tiled_slices
     m.attr("HAS_GR_MIX_CUDA") = cuda_only;      // gr_mix_norm_apply, gr_mix_silu_post, gr_mix_gate_upx
