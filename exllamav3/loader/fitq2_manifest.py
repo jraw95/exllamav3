@@ -165,6 +165,23 @@ def load_fitq2_manifest(path, *, verify_signature: bool = True) -> Fitq2Manifest
              and data["version"] == 2 and data.get("tile_order") == "input_major", "Invalid FITQ 2.0 header")
     meta, tensors = data.get("meta"), data.get("tensors")
     _require(isinstance(meta, dict) and isinstance(tensors, dict) and tensors, "Missing FITQ metadata or tensors")
+    if "required_features" in meta:
+        req_feats = meta["required_features"]
+        _require(isinstance(req_feats, list) and not req_feats,
+                 f"Unsupported FITQ required_features: {req_feats!r}")
+    shards = meta.get("shards")
+    _require(isinstance(shards, list) and bool(shards), "Missing or empty FITQ meta.shards")
+    shard_files = set()
+    for i, entry in enumerate(shards):
+        _require(isinstance(entry, dict), f"Invalid FITQ shard entry at index {i}")
+        fname = entry.get("file")
+        nbytes, doff = entry.get("bytes"), entry.get("data_offset")
+        _require(_text(fname) and fname not in shard_files, f"Invalid or duplicate FITQ shard file at index {i}")
+        _require(type(nbytes) is int and nbytes > 0 and type(doff) is int and 0 < doff <= nbytes,
+                 f"Invalid FITQ shard byte range at index {i}")
+        _require(_digest(entry.get("sha256")), f"Invalid FITQ shard sha256 at index {i}")
+        _require(_text(entry.get("group")), f"Invalid FITQ shard group at index {i}")
+        shard_files.add(fname)
     if verify_signature:
         verify_manifest_signature(raw, data)
     records = {name: Fitq2TensorRecord.parse(name, rec) for name, rec in tensors.items()}
@@ -174,8 +191,7 @@ def load_fitq2_manifest(path, *, verify_signature: bool = True) -> Fitq2Manifest
             signs = records.get(record.sign_in)
             _require(signs is not None and signs.kind == "signs" and signs.n == record.shape[1]
                      and signs.block == record.rot_in, f"{name}: missing or incompatible sign_in")
-        if "shards" in meta:
-            _require(isinstance(meta["shards"], list) and record.shard < len(meta["shards"]), f"{name}: unknown shard")
+        _require(record.shard < len(shards), f"{name}: unknown shard {record.shard}")
         for part in record.parts.values():
             _require(part not in parts, f"{name}: duplicate part {part}")
             parts.add(part)

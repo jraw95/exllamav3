@@ -145,7 +145,7 @@ def test_scalar_oracle(backend, code):
         _check(backend, view, scales, code, q, rot)
     legacy = scales.astype(np.float16)
     legacy[16:19] = 2**-24
-    override = 0.073291
+    override = 0.073291 if v else 0.0
     _check(backend, views[-1], legacy, code, *_oracle(x, legacy, code, override), override)
 
 
@@ -195,10 +195,14 @@ def test_golden(backend, name):
 def test_tiny_products(backend):
     # The project's device flags enable flush-to-zero. Exercise a subnormal
     # final weight, and a subnormal intermediate scaled back into normal range.
-    x = np.arange(256, dtype=np.uint8).reshape(16, 16)
+    rng = np.random.default_rng(404)
+    x = rng.integers(2**32, size=(1, 1, 32), dtype=np.uint32)
     for unit, scale in ((0.125, 2**-126), (2**-132, 2**30)):
         s = np.full(16, scale, dtype=np.float32)
-        _check(backend, x, s, "plain8", *_oracle(x, s, "plain8", unit), unit)
+        _check(backend, x, s, "fq4", *_oracle(x, s, "fq4", unit), unit)
+    u = np.arange(256, dtype=np.uint8).reshape(16, 16)
+    s = np.full(16, 2**-126, dtype=np.float32)
+    _check(backend, u, s, "plain8", *_oracle(u, s, "plain8"))
 
 
 def test_invalid_native_inputs(backend):
@@ -215,6 +219,10 @@ def test_invalid_native_inputs(backend):
             ext.fitq2_reconstruct_rotated(x, scale, dst, 2020)
     with pytest.raises(RuntimeError):
         ext.fitq2_reconstruct_rotated(x, s, out, 2020, float("nan"))
+    with pytest.raises(RuntimeError):
+        ext.fitq2_reconstruct_rotated(q.reshape(16, 32), s, out, 8, 0.5)
+    with pytest.raises(ValueError):
+        reconstruct_rotated_cpu(np.zeros((16, 32), dtype=np.uint8), np.ones(16, dtype=np.float32), "plain8", unit_override=0.5)
 
 
 @pytest.mark.nogpu
@@ -287,10 +295,16 @@ def test_normative_hash():
     assert weights_sha256(hashes, records) == expected
 
 
-def _write_manifest(path, records, *, bad_hash=False):
+def _write_manifest(path, records, *, bad_hash=False, shards="default", required_features=None):
     hashes = {name: "ab" * 32 for name in records}
     meta = dict(signature="0" * 64, tensor_sha256=hashes,
                 weights_sha256="0" * 64 if bad_hash else weights_sha256(hashes, records))
+    if shards == "default":
+        meta["shards"] = [dict(file="model.safetensors", bytes=4096, data_offset=256, sha256="cd" * 32, group="core")]
+    elif shards is not None:
+        meta["shards"] = shards
+    if required_features is not None:
+        meta["required_features"] = required_features
     data = dict(format="FITQ", version=2, tile_order="input_major", meta=meta, tensors=records)
     raw = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
     path.write_bytes(raw.replace(b'"signature":"' + b"0"*64,
@@ -324,6 +338,19 @@ def test_manifest(tmp_path):
         with pytest.raises(ValueError, match="parts"):
             load_fitq2_manifest(path)
         del record["parts"]["extra"]
+    _write_manifest(path, records, required_features=[])
+    assert len(load_fitq2_manifest(path).tensors) == 6
+    _write_manifest(path, records, required_features=["future_v3"])
+    with pytest.raises(ValueError, match="required_features"):
+        load_fitq2_manifest(path)
+    for bad_shards in (None, [], [None], [dict(file="", bytes=4096, data_offset=256, sha256="cd" * 32, group="core")]):
+        _write_manifest(path, records, shards=bad_shards)
+        with pytest.raises(ValueError, match="shard"):
+            load_fitq2_manifest(path)
+    records["x"]["shard"] = 1
+    _write_manifest(path, records)
+    with pytest.raises(ValueError, match="unknown shard"):
+        load_fitq2_manifest(path)
 
 
 @pytest.mark.nogpu

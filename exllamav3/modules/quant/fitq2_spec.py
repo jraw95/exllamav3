@@ -178,7 +178,12 @@ def reconstruct_rotated_cpu(streams_or_q, s_row, code, *, unit_override=0.0):
     q = _array(decode_tiles_cpu(streams_or_q, code))
     tk, tn = q.shape[:2]
     s = validate_s_row(s_row, tn * 16, allow_fp16=True)
-    unit = np.float32(unit_override or c.unit_f32 or 1)
+    if c.name == "plain8":
+        if unit_override != 0.0:
+            raise ValueError("plain8 does not accept unit_override")
+        rows = q.reshape(tk, tn, 16, 16).transpose(1, 2, 0, 3).reshape(tn * 16, tk * 16)
+        return _result((rows.astype(np.float32) - np.float32(c.centre)) * s[:, None], streams_or_q)
+    unit = np.float32(unit_override or c.unit_f32)
     if not np.isfinite(unit) or unit <= 0:
         raise ValueError("Invalid FITQ unit")
     rows = q.reshape(tk, tn, 16, 16).transpose(1, 2, 0, 3).reshape(tn * 16, tk * 16)

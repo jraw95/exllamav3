@@ -141,6 +141,7 @@ void run(at::Tensor src, at::Tensor scales, at::Tensor out, int id, float unit)
     const int64_t tiles = (n / 16) * (k / 16);
     TORCH_CHECK(tiles <= INT32_MAX, "Too many FITQ tiles");
     TORCH_CHECK(std::isfinite(unit) && unit >= 0, "Invalid FITQ unit");
+    TORCH_CHECK(!plain || unit == 0, "plain8 does not accept unit_override");
     if (unit == 0) std::memcpy(&unit, &c.unit_bits, sizeof(unit));
     Input input{static_cast<const uint8_t*>(src.data_ptr()), nullptr, nullptr, n, k, c, unit};
     if constexpr (std::is_same_v<T, uint8_t>)
@@ -153,6 +154,8 @@ void run(at::Tensor src, at::Tensor scales, at::Tensor out, int id, float unit)
         TORCH_CHECK(scales.device() == src.device() && scales.is_contiguous() && scales.dim() == 1 && scales.size(0) == n,
                     "Expected contiguous s_row [N] on input device");
         at::assert_no_overlap(scales, out);
+        TORCH_CHECK(scales.scalar_type() == at::kFloat || scales.scalar_type() == at::kHalf,
+                    "Expected FP32 or FP16 s_row");
         if (scales.scalar_type() == at::kFloat) input.fp32 = scales.data_ptr<float>();
         else input.fp16 = scales.data_ptr<at::Half>();
     }
