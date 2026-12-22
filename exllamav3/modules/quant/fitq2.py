@@ -138,10 +138,45 @@ def _resolve_out_dtypes(linears, out_dtypes):
     return resolved
 
 
+_DECODE_SCRATCH: dict[torch.device, dict] = {}
+
+
+def _get_decode_planes(device: torch.device, m: int, k: int):
+    buf = _DECODE_SCRATCH.setdefault(device, {})
+    need_mk = m * k
+    need_mb = m * (k // 128)
+    if buf.get("mk", 0) < need_mk:
+        buf["hi"] = torch.empty(need_mk, dtype=torch.int8, device=device)
+        buf["lo"] = torch.empty(need_mk, dtype=torch.uint8, device=device)
+        buf["q8"] = torch.empty(need_mk, dtype=torch.int8, device=device)
+        buf["mk"] = need_mk
+    if buf.get("mb", 0) < need_mb:
+        buf["stats"] = torch.empty((3, need_mb), dtype=torch.float32, device=device)
+        buf["mb"] = need_mb
+    hi = buf["hi"][:need_mk].view(m, k)
+    lo = buf["lo"][:need_mk].view(m, k)
+    q8 = buf["q8"][:need_mk].view(m, k)
+    st = buf["stats"][:, :need_mb].view(3, m, k // 128)
+    return hi, lo, q8, st[0], st[1], st[2]
+
+
+def _get_gemv_workspace(device: torch.device, m: int, group):
+    # fitq2_gemv_wmma resets every touched counts[id] to 0 before exit.
+    slots = sum(a.out_features // 128 for a in group) * 2 + 512
+    elems = slots * m * 128
+    buf = _DECODE_SCRATCH.setdefault(device, {})
+    if buf.get("parts_elems", 0) < elems:
+        buf["parts"] = torch.empty(elems, dtype=torch.float32, device=device)
+        buf["parts_elems"] = elems
+    if buf.get("counts_slots", 0) < slots:
+        buf["counts"] = torch.zeros(slots, dtype=torch.int32, device=device)
+        buf["counts_slots"] = slots
+    return buf["parts"], buf["counts"]
+
+
 def _decode(linears, x, dtypes):
     m, k = x.shape
-    hi, lo, q8 = (x.new_empty((m, k), dtype=d) for d in (torch.int8, torch.uint8, torch.int8))
-    sx, cb16, cb8 = x.new_empty((3, m, k // 128), dtype=torch.float32).unbind()
+    hi, lo, q8, sx, cb16, cb8 = _get_decode_planes(x.device, m, k)
     ext.fitq2_rot_quant_decode(x, linears[0].sign_in, hi, lo, q8, sx, cb16, cb8)
     threshold = float(os.environ.get("EXL3_FITQ2_A16_MIN_BITS", "5"))
     if not math.isfinite(threshold):
@@ -151,10 +186,11 @@ def _decode(linears, x, dtypes):
         group = linears[start:start + 16]
         gdtypes = dtypes[start:start + 16]
         y = [x.new_empty((m, a.out_features), dtype=dt) for a, dt in zip(group, gdtypes)]
+        parts, counts = _get_gemv_workspace(x.device, m, group)
         ext.fitq2_gemv_wmma(
             [a.streams_or_q for a in group], [a.s_row for a in group], [a.out_signs for a in group],
             [a.code.code_id for a in group], [a.unit for a in group], hi, lo, q8, sx, cb16, cb8, y,
-            [a.code.bits >= threshold for a in group],
+            [a.code.bits >= threshold for a in group], parts, counts,
         )
         outputs.extend(y)
     return outputs
@@ -267,19 +303,19 @@ def forward_fitq2_routed_decode(linears, x, *, out_dtype=None):
             out[i:i + 1].copy_(y)
             a.dispatch_counts[mode] += 1
         return out
-    hi, lo, q8 = (x.new_empty((m, k), dtype=d) for d in (torch.int8, torch.uint8, torch.int8))
-    sx, cb16, cb8 = x.new_empty((3, m, k // 128), dtype=torch.float32).unbind()
+    hi, lo, q8, sx, cb16, cb8 = _get_decode_planes(x.device, m, k)
     ext.fitq2_rot_quant_decode(rows, first.sign_in, hi, lo, q8, sx, cb16, cb8)
     threshold = float(os.environ.get("EXL3_FITQ2_A16_MIN_BITS", "5"))
     if not math.isfinite(threshold):
         raise ValueError("EXL3_FITQ2_A16_MIN_BITS must be finite")
+    parts, counts = _get_gemv_workspace(x.device, 1, [first])
     for i, a in enumerate(linears):
         yi = out[i:i + 1]
         ext.fitq2_gemv_wmma(
             [a.streams_or_q], [a.s_row], [a.out_signs],
             [a.code.code_id], [a.unit],
             hi[i:i + 1], lo[i:i + 1], q8[i:i + 1], sx[i:i + 1], cb16[i:i + 1], cb8[i:i + 1],
-            [yi], [a.code.bits >= threshold],
+            [yi], [a.code.bits >= threshold], parts, counts,
         )
         if a.bias is not None:
             yi.add_(a.bias)

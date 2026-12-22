@@ -148,8 +148,12 @@ class Tokenizer:
         # Regex
         self.ord_exp = re.compile(r"^<0x([0-9A-Fa-f]+)>$")
 
-        # Files
+        # Files (Qwen4 ships HF tokenizer.json under tokenizer-compat/)
         self.path_tokenizer_json = os.path.join(self.config.directory, "tokenizer.json")
+        if not os.path.isfile(self.path_tokenizer_json):
+            compat_tok = os.path.join(self.config.directory, "tokenizer-compat", "tokenizer.json")
+            if os.path.isfile(compat_tok):
+                self.path_tokenizer_json = compat_tok
         self.path_tokenizer_config_json = os.path.join(self.config.directory, "tokenizer_config.json")
         self.path_added_tokens_json = os.path.join(self.config.directory, "added_tokens.json")
         self.path_generation_config_json = os.path.join(self.config.directory, "generation_config.json")

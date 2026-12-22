@@ -201,7 +201,10 @@ def _build_synthetic_checkpoint(tmp_path: Path, *, num_experts: int = 4, hidden:
 
 
 def _dummy_config(stc: SafetensorsCollection):
-    infer_params = SimpleNamespace(no_reconstruct=False, packed_fp16_source=False, use_mgemm=lambda *a, **k: False)
+    infer_params = SimpleNamespace(
+        no_reconstruct=False, packed_fp16_source=False, use_mgemm=lambda *a, **k: False,
+        ngram_lock=False, ngram_stream_from_disk=False, ngram_cache_mb=0,
+    )
     return SimpleNamespace(stc=stc, infer_params=infer_params)
 
 
@@ -337,5 +340,55 @@ def test_fitq2_block_sparse_mlp_gpu(tmp_path, gpu_device, monkeypatch):
         routed = forward_fitq2_routed_decode([d.inner for d in moe.downs], a, out_dtype=torch.float)
         indiv = torch.cat([d.inner(a[i:i + 1], out_dtype=torch.float) for i, d in enumerate(moe.downs)], dim=0)
         assert torch.equal(routed, indiv)
+    finally:
+        stc.close()
+
+
+@pytest.mark.nogpu
+def test_ngram_embedding_fp8_weight_scale_cpu(tmp_path):
+    """Qwen4 FP8 PLE tables carry a scalar weight_scale tensor that must scale decoded rows."""
+    from exllamav3.modules.ngram_embedding import NGramEmbedding
+
+    raw_f8 = torch.full((8, 16), 100.0, dtype=torch.float32).to(torch.float8_e4m3fn)
+    ws = torch.tensor([0.005], dtype=torch.bfloat16)
+    st_tensors = {
+        "ple.ngram_embedding.weight": raw_f8,
+        "ple.ngram_embedding.weight_scale": ws,
+        "ple.ngram_heads_offsets": torch.tensor([0, 4], dtype=torch.int64),
+        "ple.ngram_heads_vocab_sizes": torch.tensor([4, 4], dtype=torch.int64),
+        "ple.layer_multipliers": torch.tensor([1, 3], dtype=torch.int64),
+    }
+    header = {}
+    chunks = []
+    off = 0
+    dt_map = {torch.float8_e4m3fn: "F8_E4M3", torch.bfloat16: "BF16", torch.int64: "I64"}
+    for name in sorted(st_tensors):
+        t = st_tensors[name].contiguous()
+        raw = bytes(t.view(torch.uint8).numpy().tobytes())
+        header[name] = {"dtype": dt_map[t.dtype], "shape": list(t.shape), "data_offsets": [off, off + len(raw)]}
+        chunks.append(raw)
+        off += len(raw)
+    hb = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    hb += b" " * ((8 - len(hb) % 8) % 8)
+    (tmp_path / "model.safetensors").write_bytes(struct.pack("<Q", len(hb)) + hb + b"".join(chunks))
+
+    stc = SafetensorsCollection(str(tmp_path), load_method="python")
+    try:
+        cfg = _dummy_config(stc)
+        ng = NGramEmbedding(
+            cfg, "ple.ngram_embedding",
+            ngram_size=2, heads_per_ngram=2, ple_embed_dim=32, eos_token_id=0,
+            stream_from_disk=False, out_dtype=torch.float32,
+        )
+        ng.load(torch.device("cpu"))
+        assert ng.weight_scale == pytest.approx(float(ws.float().item()))
+        rows = ng.fetch_rows(torch.tensor([0, 4], dtype=torch.int64), out_dtype=torch.float32)
+        expected = raw_f8[0].float() * float(ws.float().item())
+        assert torch.allclose(rows[0], expected, atol=1e-5, rtol=1e-4)
+        hist = torch.tensor([[0, 7, 11]], dtype=torch.int64)
+        out = ng.forward_reference(hist, {}, out_dtype=torch.float32)
+        assert torch.allclose(out, torch.full_like(out, expected[0].item()), atol=1e-5, rtol=1e-4)
+        dec = ng._decode(raw_f8[:2], None, 2)
+        assert torch.allclose(dec[0], expected, atol=1e-5, rtol=1e-4)
     finally:
         stc.close()
