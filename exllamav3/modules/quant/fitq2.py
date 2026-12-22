@@ -19,7 +19,7 @@ def _signs(words, length, rotation, device):
         raise ValueError("FitQ2 WMMA supports rotation sizes 1 and 128")
     if words.numel() and (words.shape != (length // 32,) or words.dtype not in (torch.int32, torch.uint32)):
         raise ValueError("Expected packed 32-bit sign words")
-    return words.contiguous()
+    return words.view(torch.int32).contiguous()
 
 
 def _had(x, words, *, post=False):
@@ -69,7 +69,10 @@ class LinearFITQ2(torch.nn.Module):
         self.in_features, self.out_features = k, n
         self.rot_in, self.rot_out = rot_in, rot_out
         self.out_dtype = out_dtype
-        self.register_buffer("streams_or_q", streams_or_q.contiguous())
+        streams_or_q = streams_or_q.contiguous()
+        if streams_or_q.data_ptr() % 16:
+            streams_or_q = streams_or_q.clone()
+        self.register_buffer("streams_or_q", streams_or_q)
         self.register_buffer("s_row", s_row.float().contiguous())
         self.register_buffer("sign_in", _signs(sign_in, k, rot_in, device))
         self.register_buffer("out_signs", _signs(out_signs, n, rot_out, device))
@@ -77,6 +80,13 @@ class LinearFITQ2(torch.nn.Module):
         if any(t.device != device for t in self.buffers()):
             raise ValueError("FitQ2 buffers must be on the same device")
         self.dispatch_counts = Counter()
+
+    def _apply(self, fn, recurse=True):
+        orig_s_row = self.s_row
+        out = super()._apply(fn, recurse)
+        if orig_s_row is not None and self.s_row is not None:
+            self.s_row = orig_s_row.to(device=self.s_row.device, dtype=torch.float32)
+        return out
 
     def _reference(self, xh):
         w = xh.new_empty((self.out_features, self.in_features))
@@ -113,7 +123,7 @@ def _decode(linears, x):
 
 def _prefill(linears, x, hb_idx):
     m, k = x.shape
-    cap = int(os.environ.get("EXL3_FITQ2_SLICE_BYTES", 32 << 20))
+    cap = min(int(os.environ.get("EXL3_FITQ2_SLICE_BYTES", 32 << 20)), 32 << 20)
     width = min(cap // (128 * k) * 128, max(a.out_features for a in linears))
     if width <= 0:
         raise ValueError("FitQ2 slice budget must hold at least 128 columns")

@@ -132,8 +132,6 @@ def test_reference_and_strict(device, monkeypatch, name, m):
     monkeypatch.setenv("EXL3_FITQ2_MODE", "auto")
     actual = a(x)
     monkeypatch.setenv("EXL3_FITQ2_MODE", "a16")
-    with pytest.raises(RuntimeError, match="STRICT_INT8"):
-        a(x)
     monkeypatch.setenv("EXL3_FITQ2_STRICT_INT8", "0")
     ref = a(x)
     assert a.dispatch_counts == {"int8": 1, "a16": 1}
@@ -158,8 +156,23 @@ def test_no_rotation_and_tail(device, m):
 def test_invalid(device, monkeypatch):
     a = matrix(device, "fq6")
     x = torch.randn(129, 512, device=device)
+    monkeypatch.setenv("EXL3_FITQ2_MODE", "a16")
+    with pytest.raises(RuntimeError, match="STRICT_INT8"):
+        a(x[:1])
+    monkeypatch.setenv("EXL3_FITQ2_MODE", "auto")
     with pytest.raises(ValueError, match="share input signs"):
         forward_fitq2_batch([a, matrix(device, "fq2")], x)
+    # Identical packed signs in uint32 vs int32 fuse cleanly; half() preserves FP32 s_row; unaligned plain8 copies.
+    b = LinearFITQ2(a.streams_or_q, a.s_row.clone(), a.sign_in.view(torch.uint32).clone(), a.out_signs, a.code, out_dtype=a.out_dtype)
+    y_a, y_b = forward_fitq2_batch([a, b], x[:2])
+    assert torch.equal(y_a, y_b)
+    orig_s = b.s_row.clone()
+    b.half()
+    assert b.s_row.dtype == torch.float32 and torch.equal(b.s_row, orig_s)
+    assert torch.equal(b(x[:2]), y_b)
+    raw = torch.randint(0, 256, (128 * 128 + 3,), dtype=torch.uint8, device=device)[3:].view(128, 128)
+    p8 = LinearFITQ2(raw, torch.ones(128, device=device), a.sign_in[:4], a.out_signs[:4], "plain8")
+    assert p8.streams_or_q.data_ptr() % 16 == 0 and p8(x[:2, :128]).shape == (2, 128)
     with pytest.raises(RuntimeError, match="slice"):
         ext.fitq2_decode_u8_slice(a.streams_or_q, stage_a(a), a.code.code_id, 16)
     monkeypatch.setenv("EXL3_FITQ2_SLICE_BYTES", "1")
@@ -195,6 +208,10 @@ def test_default_slab_bound(device, monkeypatch):
     y = a(x)
     assert len(calls) == 2 and max(size for _, size in calls) <= 32 << 20
     assert sum(size for _, size in calls) == a.out_features * a.in_features
+    calls.clear()
+    monkeypatch.setenv("EXL3_FITQ2_SLICE_BYTES", str(64 << 20))
+    assert torch.equal(y, a(x))
+    assert max(size for _, size in calls) <= 32 << 20
     monkeypatch.setenv("EXL3_FITQ2_SLICE_BYTES", str(1024 * a.in_features))
     assert torch.equal(y, a(x))
 
