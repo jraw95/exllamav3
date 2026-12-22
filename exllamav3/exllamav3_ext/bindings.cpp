@@ -25,6 +25,7 @@
 #include "quant/quantize.cuh"
 #include "quant/pack.cuh"
 #include "quant/reconstruct.cuh"
+#include "quant/fitq2_decode.cuh"
 #include "quant/hadamard.cuh"
 #include "quant/exl3_gemm.cuh"
 #include "quant/exl3_gemv.cuh"
@@ -234,6 +235,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("pack_trellis_frac", &pack_trellis_frac, "pack_trellis_frac");
     m.def("unpack_trellis_frac", &unpack_trellis_frac, "unpack_trellis_frac");
     m.def("pack_signs", &pack_signs, "pack_signs");
+    m.def("fitq2_decode_tiles", &fitq2_decode_tiles, py::arg("streams"), py::arg("q_out"), py::arg("code_id"));
+    m.def("fitq2_reconstruct_rotated", &fitq2_reconstruct_rotated, py::arg("streams_or_q"), py::arg("s_row"),
+          py::arg("out"), py::arg("code_id"), py::arg("unit_override") = 0.0f);
+    m.def("fitq2_reconstruct_rotated_fp16", &fitq2_reconstruct_rotated_fp16, py::arg("streams_or_q"), py::arg("s_row"),
+          py::arg("out"), py::arg("code_id"), py::arg("unit_override") = 0.0f);
     m.def("reconstruct", &reconstruct, "reconstruct");
     m.def("reconstruct_had_slice", &reconstruct_had_slice, "reconstruct_had_slice");
     m.def("reconstruct_had_batch", &reconstruct_had_batch, "reconstruct_had_batch");
