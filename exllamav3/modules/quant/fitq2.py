@@ -1,0 +1,191 @@
+"""Packed FitQ 2.0 linears for RDNA4 and an explicit FP16 reference."""
+
+from collections import Counter
+import math
+import os
+
+import torch
+
+from ...ext import exllamav3_ext as ext
+from ...util.backend import gfx_arch
+from .fitq2_spec import Fitq2CodeSpec, resolve_fitq2_code, validate_rotation
+
+
+def _signs(words, length, rotation, device):
+    if words is None:
+        words = torch.empty(0, dtype=torch.int32, device=device)
+    validate_rotation(rotation, length, bool(words.numel()))
+    if rotation not in (1, 128):
+        raise ValueError("FitQ2 WMMA supports rotation sizes 1 and 128")
+    if not words.numel():
+        return torch.empty(0, dtype=torch.int32, device=device)
+    if words.shape != (length // 32,) or words.dtype not in (torch.int32, torch.uint32):
+        raise ValueError("Expected packed 32-bit sign words")
+    return words.view(torch.int32).contiguous()
+
+
+def _had(x, words, *, post=False):
+    if not words.numel():
+        return x
+    shifts = torch.arange(32, dtype=torch.int32, device=x.device)
+    bits = (words.view(torch.int32)[:, None] >> shifts) & 1
+    signs = (1 - 2 * bits.flatten()).half()
+    y = torch.empty_like(x)
+    ext.had_r_128(x, y, None if post else signs, signs if post else None, 1.0)
+    return y
+
+
+class LinearFITQ2(torch.nn.Module):
+    """Inference-only projection from K inputs to N outputs.
+
+    Supply contiguous packed sign words for each 128-point rotation, or None
+    with rotation size 1. The optional prefill high plane uses the same tile
+    layout as the low plane. Its indices select 128-wide blocks along K.
+    """
+
+    quant_type = "fitq2"
+
+    def __init__(self, streams_or_q, s_row, sign_in, out_signs, code, unit=None,
+                 rot_in=128, rot_out=128, bias=None, out_dtype=torch.half):
+        super().__init__()
+        self.code = resolve_fitq2_code(code.code_id if isinstance(code, Fitq2CodeSpec) else code)
+        device = streams_or_q.device
+        if self.code.words:
+            if (streams_or_q.ndim != 3 or streams_or_q.dtype not in (torch.int16, torch.int32, torch.uint32)
+                    or streams_or_q.size(2) * streams_or_q.element_size() != self.code.words * 4):
+                raise ValueError("Invalid FitQ2 stream shape or dtype")
+            k, n = (d * 16 for d in streams_or_q.shape[:2])
+        else:
+            if streams_or_q.ndim != 2 or streams_or_q.dtype != torch.uint8 or unit not in (None, 1):
+                raise ValueError("plain8 requires uint8 [N,K] and unit 1")
+            n, k = streams_or_q.shape
+        self.unit = (self.code.unit_f32 or 1.0) if unit is None else float(unit)
+        if not math.isfinite(self.unit) or self.unit <= 0:
+            raise ValueError("Expected a positive finite unit")
+        if not n or not k or n % 128 or k % 128:
+            raise ValueError("FitQ2 WMMA requires N and K divisible by 128")
+        if s_row.shape != (n,) or s_row.dtype not in (torch.float16, torch.float32):
+            raise ValueError("Expected floating point s_row[N]")
+        if out_dtype not in (torch.float16, torch.float32) or (bias is not None and bias.shape != (n,)):
+            raise ValueError("Invalid output dtype or bias shape")
+        self.in_features, self.out_features = k, n
+        self.rot_in, self.rot_out = rot_in, rot_out
+        self.out_dtype = out_dtype
+        streams_or_q = streams_or_q.contiguous()
+        if streams_or_q.data_ptr() % 16:
+            streams_or_q = streams_or_q.clone()
+        self.register_buffer("streams_or_q", streams_or_q)
+        self.register_buffer("s_row", s_row.float().contiguous())
+        self.register_buffer("sign_in", _signs(sign_in, k, rot_in, device))
+        self.register_buffer("out_signs", _signs(out_signs, n, rot_out, device))
+        self.register_buffer("bias", bias)
+        if any(t.device != device for t in self.buffers()):
+            raise ValueError("FitQ2 buffers must be on the same device")
+        self.dispatch_counts = Counter()
+
+    def _apply(self, fn, recurse=True):
+        orig_s_row = self.s_row
+        out = super()._apply(fn, recurse)
+        if orig_s_row is not None and self.s_row is not None and self.s_row.dtype != torch.float32:
+            if orig_s_row.is_meta and not self.s_row.is_meta:
+                self.s_row = self.s_row.to(dtype=torch.float32)
+            else:
+                self.s_row = orig_s_row.to(device=self.s_row.device, dtype=torch.float32)
+        return out
+
+    def _reference(self, xh):
+        w = xh.new_empty((self.out_features, self.in_features))
+        override = self.unit if self.code.words else 0.0
+        ext.fitq2_reconstruct_rotated_fp16(self.streams_or_q, self.s_row, w, self.code.code_id, override)
+        # Native [N,K] reconstruction, NT GEMM via the transposed view.
+        y = torch.mm(xh, w.T)
+        return _had(y, self.out_signs, post=True).to(self.out_dtype)
+
+    def forward(self, x, *, hb_idx=None):
+        return forward_fitq2_batch([self], x, hb_idx=hb_idx)[0]
+
+
+def _decode(linears, x):
+    m, k = x.shape
+    hi, lo, q8 = (x.new_empty((m, k), dtype=d) for d in (torch.int8, torch.uint8, torch.int8))
+    sx, cb16, cb8 = x.new_empty((3, m, k // 128), dtype=torch.float32).unbind()
+    ext.fitq2_rot_quant_decode(x, linears[0].sign_in, hi, lo, q8, sx, cb16, cb8)
+    threshold = float(os.environ.get("EXL3_FITQ2_A16_MIN_BITS", "5"))
+    if not math.isfinite(threshold):
+        raise ValueError("EXL3_FITQ2_A16_MIN_BITS must be finite")
+    outputs = []
+    for start in range(0, len(linears), 16):
+        group = linears[start:start + 16]
+        y = [x.new_empty((m, a.out_features), dtype=a.out_dtype) for a in group]
+        ext.fitq2_gemv_wmma(
+            [a.streams_or_q for a in group], [a.s_row for a in group], [a.out_signs for a in group],
+            [a.code.code_id for a in group], [a.unit for a in group], hi, lo, q8, sx, cb16, cb8, y,
+            [a.code.bits >= threshold for a in group],
+        )
+        outputs.extend(y)
+    return outputs
+
+
+def _prefill(linears, x, hb_idx):
+    m, k = x.shape
+    cap = min(int(os.environ.get("EXL3_FITQ2_SLICE_BYTES", 32 << 20)), 32 << 20)
+    width = min(cap // (128 * k) * 128, max(a.out_features for a in linears))
+    if width <= 0:
+        raise ValueError("FitQ2 slice budget must hold at least 128 columns")
+    tile = x.new_empty(((m + 15) // 16, k // 16, 256), dtype=torch.int8)
+    high = torch.empty_like(tile) if hb_idx is not None else None
+    sx, cs = x.new_empty((2, m), dtype=torch.float32).unbind()
+    ext.fitq2_rot_quant_tile_i8(x, linears[0].sign_in, tile, sx, cs, high, hb_idx)
+    slab = x.new_empty(k * width, dtype=torch.uint8)
+    outputs = []
+    for a in linears:
+        y = x.new_empty((m, a.out_features), dtype=a.out_dtype)
+        for start in range(0, a.out_features, width):
+            end = min(start + width, a.out_features)
+            w = slab[:k * (end - start)].view(k // 16, (end - start) // 16, 256)
+            ext.fitq2_decode_u8_slice(a.streams_or_q, w, a.code.code_id, start)
+            dest = y if width >= a.out_features else y.new_empty((m, end - start))
+            ext.fitq2_igemm_tiled(w, tile, sx, cs, a.s_row[start:end], a.out_signs[start // 32:end // 32],
+                                  dest, a.unit, a.code.centre, high, hb_idx)
+            if dest is not y:
+                y[:, start:end].copy_(dest)
+        outputs.append(y)
+    return outputs
+
+
+def forward_fitq2_batch(linears, x, *, hb_idx=None):
+    """Apply matrices sharing one signed input, preserving all leading dimensions.
+
+    Pass the same sign tensor to avoid comparing its contents across projections.
+    For prefill, hb_idx is a device int32 vector of unique indices in [0, K/128).
+    """
+    if not linears:
+        return []
+    first = linears[0]
+    if x.ndim < 1 or not x.numel() or x.dtype not in (torch.float16, torch.float32):
+        raise ValueError("Expected nonempty FP16 or FP32 activations")
+    for a in linears:
+        if a.in_features != x.size(-1) or a.s_row.device != x.device:
+            raise ValueError("Mismatched FitQ2 input shape or device")
+        if a.sign_in.data_ptr() != first.sign_in.data_ptr() and not torch.equal(a.sign_in, first.sign_in):
+            raise ValueError("Fused FitQ2 matrices must share input signs")
+    mode = os.environ.get("EXL3_FITQ2_MODE", "auto").lower()
+    if mode not in ("auto", "int8", "a16"):
+        raise ValueError(f"Unknown EXL3_FITQ2_MODE {mode!r}")
+    rows = x.reshape(-1, x.size(-1)).contiguous()
+    if mode == "a16":
+        if os.environ.get("EXL3_FITQ2_STRICT_INT8") == "1":
+            raise RuntimeError("EXL3_FITQ2_STRICT_INT8 forbids A16 reconstruction")
+        xh = _had(rows.half(), first.sign_in)
+        results = [a._reference(xh) for a in linears]
+    else:
+        if not (x.is_cuda and getattr(ext, "HAS_FITQ2_ROCM_WMMA", False) and gfx_arch(x.device).startswith("gfx12")):
+            raise RuntimeError("FitQ2 int8 requires gfx12 ROCm WMMA. Select a16 explicitly for verification.")
+        mode = "int8"
+        results = _decode(linears, rows) if len(rows) <= 64 else _prefill(linears, rows, hb_idx)
+    for i, (a, y) in enumerate(zip(linears, results)):
+        if a.bias is not None:
+            y.add_(a.bias)
+        results[i] = y.view(*x.shape[:-1], a.out_features)
+        a.dispatch_counts[mode] += 1
+    return results
