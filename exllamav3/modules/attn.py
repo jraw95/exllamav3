@@ -8,6 +8,7 @@ from . import Module, Linear, RMSNorm, LayerNorm
 from .linear import has_runtime_lora, lora_graphed, lora_epoch
 from ..constants import PAGE_SIZE
 from .multilinear import MultiLinear, SlicedMultiLinear
+from .quant.fitq2 import can_fuse_fitq2_linears, forward_fitq2_batch
 from ..ext import exllamav3_ext as ext
 from ..util.backend import QKV_SLICE
 from ..model.model_tp_alloc import TPAllocation
@@ -753,6 +754,26 @@ class Attention(Module):
             self.multi_qkv is not None and bsz * q_len <= 32 and not (use_lora and self._lora_qkvg)
         ):
             q, k, v, g = self.project_qkv_sliced(x, bsz, q_len)
+            return self.finish_qkv(q, k, v, g, bsz, q_len, params, x_in)
+
+        if (
+            self.multi_qg is None and self.multi_kv is None and
+            not self.use_k_as_v and self.g_proj is None and
+            not (use_lora and self._lora_qkvg) and
+            can_fuse_fitq2_linears((self.q_proj, self.k_proj, self.v_proj), params)
+        ):
+            q, k, v = forward_fitq2_batch([self.q_proj.inner, self.k_proj.inner, self.v_proj.inner], x)
+            if self.interleaved_gate:
+                if self.head_dim % 8 == 0 and q.dtype == torch.half:
+                    qg = q
+                    q = torch.empty((bsz, q_len, self.num_q_heads, self.head_dim), dtype = torch.half, device = qg.device)
+                    g = torch.empty((bsz, q_len, self.num_q_heads * self.head_dim), dtype = torch.half, device = qg.device)
+                    ext.deinterleave_qg(qg, q, g, self.head_dim)
+                else:
+                    q, g = torch.chunk(q.view(bsz, q_len, -1, self.head_dim * 2), 2, dim = -1)
+                    g = g.reshape(bsz, q_len, -1)
+            else:
+                g = None
             return self.finish_qkv(q, k, v, g, bsz, q_len, params, x_in)
 
         if self.multi_qg is None or bsz * q_len > 32:

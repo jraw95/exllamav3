@@ -8,6 +8,7 @@ from ..util.device_copy import host_to_device
 from ..util.tensor import to2
 from . import Module, Linear
 from .multilinear import MultiLinear
+from .quant.fitq2 import can_fuse_fitq2_linears, forward_fitq2_batch, forward_fitq2_routed_decode
 from ..ext import exllamav3_ext as ext
 from ..util.backend import ROCM, MOE_FUSED_ROWS, MOE_BATCH_RECON, MOE_MTILE, DECODE_MAX_BSZ
 from dataclasses import dataclass, replace
@@ -565,6 +566,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     raise ValueError(f"Unknown gateless activation function {activation_fn}")
 
         self.is_quantized = False
+        self.is_fitq2 = False
         self.support_fused = False
         self.support_quant_paths = False
         self.multi_gate = None
@@ -654,15 +656,20 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
 
         # Test if experts can be fused
         num_exl3_tensors = 0
-        num_nonexl3_tensors = 0
+        num_fitq2_tensors = 0
+        num_other_tensors = 0
         for l in self.gates + self.ups + self.downs:
             if l.quant_type == "exl3":
                 num_exl3_tensors += 1
+            elif l.quant_type == "fitq2":
+                num_fitq2_tensors += 1
             else:
-                num_nonexl3_tensors += 1
-        if num_exl3_tensors and num_nonexl3_tensors:
+                num_other_tensors += 1
+        num_nonexl3_tensors = num_fitq2_tensors + num_other_tensors
+        if (num_exl3_tensors and num_nonexl3_tensors) or (num_fitq2_tensors and (num_exl3_tensors or num_other_tensors)):
             print(f" !! Warning, partially quantized block-sparse MLP layer: {self.key}")
         self.is_quantized = (num_exl3_tensors > 0 and num_nonexl3_tensors == 0)
+        self.is_fitq2 = (num_fitq2_tensors > 0 and num_exl3_tensors == 0 and num_other_tensors == 0)
 
         # MultiLinear stores one bitrate and codebook per projection, so both must match across its experts.
         uniform_k = self.is_quantized and all(
@@ -1562,6 +1569,38 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         elif self.intermediate_size == 0 or self.num_local_experts == 0:
             final_hidden_states = torch.zeros(eshape, dtype = torch.float, device = y.device)
 
+        # Fused FitQ 2.0 single-token routed decode: batch all active gate+up projections in one
+        # shared-input WMMA launch, apply gated activation once, and share one input-rotation
+        # quantization across the active down projections.
+        elif (
+            self.is_fitq2 and bsz == 1 and self.gated and not experts_lora and
+            "capture" not in params and "capture_sens" not in params and
+            self.num_local_experts == self.num_experts and
+            self.num_experts_per_tok <= 32
+        ):
+            eids = selected_experts[0].tolist()
+            k_sel = len(eids)
+            gu_linears = [self.gates[e] for e in eids] + [self.ups[e] for e in eids]
+            down_linears = [self.downs[e] for e in eids]
+            if can_fuse_fitq2_linears(gu_linears, params) and can_fuse_fitq2_linears(down_linears, params):
+                gu_outs = forward_fitq2_batch([l.inner for l in gu_linears], y)
+                g = torch.cat(gu_outs[:k_sel], dim = 0)
+                u = torch.cat(gu_outs[k_sel:], dim = 0)
+                a = u if self.interm_dtype == torch.half else torch.empty_like(u, dtype = torch.half)
+                self.activation_fn_call(g, u, a, self.act_limit)
+                d_all = forward_fitq2_routed_decode([l.inner for l in down_linears], a, out_dtype = torch.float)
+                final_hidden_states = (d_all * routing_weights[0].float().unsqueeze(1)).sum(dim = 0, keepdim = True).reshape(eshape)
+            else:
+                final_hidden_states = torch.zeros((1, self.expert_size), dtype = torch.float, device = y.device)
+                for j, exp_i in enumerate(eids):
+                    u = self.ups[exp_i].forward(y, params)
+                    g = self.gates[exp_i].forward(y, params)
+                    a = u if self.interm_dtype == torch.half else torch.empty_like(u, dtype = torch.half)
+                    self.activation_fn_call(g, u, a, self.act_limit)
+                    d_i = self.downs[exp_i].forward(a, params)
+                    final_hidden_states += d_i * routing_weights[0, j].float()
+                final_hidden_states = final_hidden_states.reshape(eshape)
+
         # Torch/C++/fused path
         elif (
             (bsz >= self.f_threshold and not bszn_eligible) or not self.is_quantized or
@@ -1933,6 +1972,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     else:
                         # Torch path (slabbed by dq_sub for large chunks; dq_sub == 0 during calibration)
                         def mlp(exp_i, xc, tx_cur):
+                            if self.gated and not experts_lora and can_fuse_fitq2_linears((self.gates[exp_i], self.ups[exp_i]), params):
+                                g, u = forward_fitq2_batch([self.gates[exp_i].inner, self.ups[exp_i].inner], xc)
+                                a = u if self.interm_dtype == torch.half else torch.empty_like(u, dtype = torch.half)
+                                self.activation_fn_call(g, u, a, self.act_limit)
+                                return self.downs[exp_i].forward(a, params)
                             u = self.ups[exp_i].forward(xc, params)
                             if self.gated:
                                 g = self.gates[exp_i].forward(xc, params)
