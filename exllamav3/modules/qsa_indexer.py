@@ -532,19 +532,19 @@ class QSAIndexer(Module):
         cache_seqlens_cpu: torch.Tensor,
         params: dict,
         seqlens: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        qk_pre: torch.Tensor | None = None,
+        need_q: bool = True,
+    ) -> torch.Tensor | None:
         """
         Project the current tokens, write raw keys into the paged plane, (re)pool the blocks the
         chunk touches. Returns the roped indexer queries (bsz, seq, n_heads, head_dim) for
-        selection (a reused static, valid until the next call). The BC graph's plane kernels,
-        JIT-launched: fused qk GEMM -> split + q RMS norm -> in-place partial rope with the
-        device cache lengths as positions -> raw append -> pool update. No rope-table gathers,
-        no per-layer H2D copy of the positions, no index arithmetic in torch. The pool kernel
-        also writes the chunk's trailing incomplete pool (never selected; rebuilt once complete).
+        selection (a reused static, valid until the next call), or None when need_q is False.
+        For decode-sized calls (seqlen <= 32) with NEOX RoPE, launches the consolidated
+        _qsa_prep_kernel in a single kernel launch instead of four separate kernels.
         """
-        from .attention_fn.qsa_triton import _qsa_stage_kernel, _qsa_pool_update_kernel
+        from .attention_fn.qsa_triton import _qsa_stage_kernel, _qsa_pool_update_kernel, _qsa_prep_kernel
         from .attention_fn.mla_triton import _mla_plane_update_kernel
-        from ..util.tensor import g_tensor_cache, get_for_device
+        from ..util.tensor import get_for_device
         bsz, seqlen, _ = x.shape
         dev = x.device
         cr, H, dk = self.compress_ratio, self.n_heads, self.head_dim
@@ -558,9 +558,38 @@ class QSAIndexer(Module):
         npr = bt.shape[1]
         page_size = layer.raw_k.shape[1]
 
-        qk = self.index_qk_proj.forward(x.contiguous(), params).view(R, (H + 1) * dk)
+        if qk_pre is not None:
+            qk = qk_pre.view(R, (H + 1) * dk)
+            if not qk.is_contiguous():
+                qk = qk.contiguous()
+        else:
+            qk = self.index_qk_proj.forward(x.contiguous(), params).view(R, (H + 1) * dk)
+
         q = self._workspace(R, R * H * dk, torch.half, "qsa_up_q", dev) \
             .view(bsz, seqlen, H, dk)
+
+        if (
+            seqlen <= 32 and
+            os.environ.get("EXL3_QSA_FUSE_PREP", "1") != "0" and
+            int(rope.rope_settings.rope_style) == 2
+        ):
+            q_progs = (seqlen * H) if need_q else 0
+            maxpools = seqlen // cr + 1
+            with torch.cuda.device(dev):
+                _qsa_prep_kernel[(bsz, q_progs + seqlen + maxpools)](
+                    qk, self._norm_w_half("q", dev), self._norm_w_half("k", dev),
+                    q, layer.raw_k.view(-1, dk), layer.pooled.view(-1, dk),
+                    rope.inv_freq, bt, seqlens, npr,
+                    page_size = page_size, P = cr, H_i = H, D = dk,
+                    ROPE_R = 2 * rope.inv_freq.numel(),
+                    attn_factor = float(rope.attn_factor),
+                    q_eps = float(self.q_layernorm.rms_norm_eps),
+                    k_eps = float(self.k_layernorm.rms_norm_eps),
+                    Q_LEN = seqlen, HAS_Q = bool(need_q),
+                    num_warps = 2, num_stages = 1,
+                )
+            return q if need_q else None
+
         kraw = self._workspace(R, R * dk, torch.half, "qsa_up_k", dev) \
             .view(bsz, seqlen, dk)
         with torch.cuda.device(dev):
@@ -582,7 +611,7 @@ class QSAIndexer(Module):
                 attn_factor = float(rope.attn_factor),
                 eps = float(self.k_layernorm.rms_norm_eps), MAXPOOLS = 1,
             )
-        return q
+        return q if need_q else None
 
     def update_planes_ref(
         self,

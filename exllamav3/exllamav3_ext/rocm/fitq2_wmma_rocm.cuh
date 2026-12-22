@@ -25,4 +25,46 @@ void fitq2_rot_quant_tile_i8(Tensor x, Tensor signs, Tensor tile, Tensor sx, Ten
                              OptionalTensor hb);
 void fitq2_igemm_tiled(Tensor w, Tensor x, Tensor sx, Tensor cs, Tensor scales, Tensor signs, Tensor y, float unit,
                        float centre, OptionalTensor high, OptionalTensor hb);
+// Device-resident descriptor table for routed FitQ 2.0 MoE experts (built once per layer).
+Tensor fitq2_build_expert_table(const Tensors& src, const Tensors& scales, const Tensors& signs,
+                                const std::vector<int>& codes, const std::vector<float>& units,
+                                const std::vector<bool>& split, int k, int n);
+// Zero-sync device-routed MoE decode for 1..16 tokens (optionally fused with 1 shared expert).
+void fitq2_moe_decode(Tensor x, Tensor selected_experts, Tensor routing_weights, OptionalTensor gate_table,
+                      Tensor up_table, Tensor down_table, Tensor sign_in_gu, Tensor sign_in_down, Tensor out,
+                      int num_experts, int k_in, int interm, int h_out, int act_type, float act_limit,
+                      OptionalTensor sh_gate_table = std::nullopt, OptionalTensor sh_up_table = std::nullopt,
+                      OptionalTensor sh_down_table = std::nullopt, OptionalTensor sh_sign_in_gu = std::nullopt,
+                      OptionalTensor sh_sign_in_down = std::nullopt, OptionalTensor sh_gate_w = std::nullopt);
+// Zero-sync grouped MoE prefill/batched pass for arbitrary token counts (64-row WMMA tiles).
+void fitq2_moe_prefill(Tensor x, Tensor token_sorted, Tensor weight_sorted, Tensor inv_order, Tensor expert_offsets,
+                       OptionalTensor gate_table, Tensor up_table, Tensor down_table, Tensor sign_in_gu,
+                       Tensor sign_in_down, Tensor out, int num_experts, int top_k, int k_in, int interm, int h_out,
+                       int act_type, float act_limit, bool allow_split_gu = true, bool allow_split_dn = true);
+// Zero-sync C++ shared GatedMLP decode + optional sigmoid-gated residual add into out_accum.
+void fitq2_shared_mlp_decode(Tensor x, OptionalTensor gate_table, Tensor up_table, Tensor down_table,
+                             Tensor sign_in_gu, Tensor sign_in_down, OptionalTensor shared_gate_w, Tensor out_accum,
+                             int k_in, int interm, int h_out, int act_type, float act_limit);
+// Pre-compiled dense/fused FitQ 2.0 decode GEMV plan (eliminates per-call pybind11 + scheduling overhead).
+struct Fitq2GemvPlan
+{
+    int device_index = 0;
+    int k = 0;
+    int nb = 0;
+    int num_matrices = 0;
+    int groups = 0;
+    int slots = 0;
+    const void* sign_in_ptr = nullptr;
+    std::vector<int> out_features;
+    std::vector<bool> out_fp32;
+    std::vector<Tensor> keep_refs; // keeps weight/sign/scale tensors alive
+    // Opaque pre-built Grp[16] bytes (avoids exposing internal kernel struct in header)
+    alignas(16) uint8_t grp_storage[16 * 80];
+
+    Fitq2GemvPlan(const Tensors& src, const Tensors& scales, const Tensors& signs, Tensor sign_in,
+                  const std::vector<int>& codes, const std::vector<float>& units, const std::vector<bool>& split,
+                  const std::vector<bool>& out_is_fp32);
+    Tensors run(Tensor x);
+    void run_into(Tensor x, const Tensors& y_list);
+};
 } // namespace fitq2

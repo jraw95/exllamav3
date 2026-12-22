@@ -112,6 +112,35 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("w_u8_tile"), py::arg("x_i8_tile"), py::arg("sx_row"), py::arg("cs_row"), py::arg("s_row"),
           py::arg("out_signs"), py::arg("y_out"), py::arg("unit"), py::arg("centre"),
           py::arg("x_hi_tile") = py::none(), py::arg("hb_idx") = py::none());
+    m.def("fitq2_build_expert_table", &fitq2::fitq2_build_expert_table,
+          py::arg("streams_list"), py::arg("s_row_list"), py::arg("out_signs_list"), py::arg("code_ids"),
+          py::arg("units"), py::arg("a16_flags"), py::arg("k"), py::arg("n"));
+    m.def("fitq2_moe_decode", &fitq2::fitq2_moe_decode,
+          py::arg("x"), py::arg("selected_experts"), py::arg("routing_weights"), py::arg("gate_table"),
+          py::arg("up_table"), py::arg("down_table"), py::arg("sign_in_gu"), py::arg("sign_in_down"),
+          py::arg("out"), py::arg("num_experts"), py::arg("k_in"), py::arg("interm"), py::arg("h_out"),
+          py::arg("act_type"), py::arg("act_limit"),
+          py::arg("sh_gate_table") = py::none(), py::arg("sh_up_table") = py::none(),
+          py::arg("sh_down_table") = py::none(), py::arg("sh_sign_in_gu") = py::none(),
+          py::arg("sh_sign_in_down") = py::none(), py::arg("sh_gate_w") = py::none());
+    m.def("fitq2_moe_prefill", &fitq2::fitq2_moe_prefill,
+          py::arg("x"), py::arg("token_sorted"), py::arg("weight_sorted"), py::arg("inv_order"),
+          py::arg("expert_offsets"), py::arg("gate_table"), py::arg("up_table"), py::arg("down_table"),
+          py::arg("sign_in_gu"), py::arg("sign_in_down"), py::arg("out"), py::arg("num_experts"),
+          py::arg("top_k"), py::arg("k_in"), py::arg("interm"), py::arg("h_out"), py::arg("act_type"),
+          py::arg("act_limit"), py::arg("allow_split_gu") = true, py::arg("allow_split_dn") = true);
+    m.def("fitq2_shared_mlp_decode", &fitq2::fitq2_shared_mlp_decode,
+          py::arg("x"), py::arg("gate_table"), py::arg("up_table"), py::arg("down_table"),
+          py::arg("sign_in_gu"), py::arg("sign_in_down"), py::arg("shared_gate_w"), py::arg("out_accum"),
+          py::arg("k_in"), py::arg("interm"), py::arg("h_out"), py::arg("act_type"), py::arg("act_limit"));
+    py::class_<fitq2::Fitq2GemvPlan>(m, "Fitq2GemvPlan")
+        .def(py::init<const fitq2::Tensors&, const fitq2::Tensors&, const fitq2::Tensors&, at::Tensor,
+                      const std::vector<int>&, const std::vector<float>&, const std::vector<bool>&,
+                      const std::vector<bool>&>(),
+             py::arg("streams_list"), py::arg("s_row_list"), py::arg("out_signs_list"), py::arg("sign_in"),
+             py::arg("code_ids"), py::arg("units"), py::arg("a16_flags"), py::arg("out_is_fp32"))
+        .def("run", &fitq2::Fitq2GemvPlan::run, py::arg("x"))
+        .def("run_into", &fitq2::Fitq2GemvPlan::run_into, py::arg("x"), py::arg("y_list"));
 #else
     const bool cuda_only = true;
     m.attr("HAS_FITQ2_ROCM_WMMA") = false;
