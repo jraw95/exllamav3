@@ -17,7 +17,9 @@ def _signs(words, length, rotation, device):
     validate_rotation(rotation, length, bool(words.numel()))
     if rotation not in (1, 128):
         raise ValueError("FitQ2 WMMA supports rotation sizes 1 and 128")
-    if words.numel() and (words.shape != (length // 32,) or words.dtype not in (torch.int32, torch.uint32)):
+    if not words.numel():
+        return torch.empty(0, dtype=torch.int32, device=device)
+    if words.shape != (length // 32,) or words.dtype not in (torch.int32, torch.uint32):
         raise ValueError("Expected packed 32-bit sign words")
     return words.view(torch.int32).contiguous()
 
@@ -84,8 +86,11 @@ class LinearFITQ2(torch.nn.Module):
     def _apply(self, fn, recurse=True):
         orig_s_row = self.s_row
         out = super()._apply(fn, recurse)
-        if orig_s_row is not None and self.s_row is not None:
-            self.s_row = orig_s_row.to(device=self.s_row.device, dtype=torch.float32)
+        if orig_s_row is not None and self.s_row is not None and self.s_row.dtype != torch.float32:
+            if orig_s_row.is_meta and not self.s_row.is_meta:
+                self.s_row = self.s_row.to(dtype=torch.float32)
+            else:
+                self.s_row = orig_s_row.to(device=self.s_row.device, dtype=torch.float32)
         return out
 
     def _reference(self, xh):
