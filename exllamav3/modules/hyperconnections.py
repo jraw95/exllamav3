@@ -518,8 +518,8 @@ class GatedResidual(Module):
     {key}.input_mix_weight_up.weight and, for the site form, {key}.block_inject_weight.weight.
     """
 
-    FUSED_MAX_R = 8             # the fused decode pair; beyond this the tiled/Triton prefill path is cheaper
-    DECODE_FOLD_MAX_R = 8       # decode row counts where folding hc_apply into gr_mix beats the separate launch
+    FUSED_MAX_R = 16 if ROCM else 8             # the fused decode pair (ROCm gfx12 WMMA covers R <= 16)
+    DECODE_FOLD_MAX_R = 16 if ROCM else 8       # decode row counts where folding hc_apply into gr_mix beats the separate launch
 
     def __init__(
         self,
@@ -959,7 +959,6 @@ class GatedResidual(Module):
         )
         if (
             (can_defer_prefill or can_defer_decode)
-            and not params.get("export_state_layers")
             and x.is_contiguous() and x.dtype == torch.float
         ):
             params["hc_pending"] = (x, y2.contiguous(), post.reshape(R, self.hc_mult).contiguous(), None)

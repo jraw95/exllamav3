@@ -3,6 +3,7 @@ import copy
 import torch
 from torch import nn
 from ...ext import exllamav3_ext as ext
+from ...util.backend import ROCM
 from ...util.tensor import to2
 from ...util import first_not_none
 
@@ -90,10 +91,16 @@ class LinearFP16:
             # tower at m ~4k); a single async H2D pass then a normal GEMM costs one transfer
             weight = torch.empty(pinned.shape, dtype = pinned.dtype, device = x.device)
             weight.copy_(pinned, non_blocking = True)
-        if dtype == x.dtype:
+        if (
+            dtype == x.dtype and not (
+                ROCM and pinned is None and x.is_cuda and x.dtype == torch.half and weight.dtype == torch.half and
+                1 <= x.shape[0] <= 16 and self.out_features >= 512 and (self.out_features & 63) == 0 and
+                (self.in_features & 15) == 0
+            )
+        ):
             torch.matmul(x, weight, out = y)
         else:
-            ext.hgemm(x, weight, y)
+            ext.hgemm(x if x.is_contiguous() else x.contiguous(), weight, y)
         if self.bias is not None:
             y += self.bias
         y = y.view(out_shape)

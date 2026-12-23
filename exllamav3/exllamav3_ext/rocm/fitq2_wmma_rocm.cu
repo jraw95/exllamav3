@@ -822,6 +822,14 @@ struct TileTask
     u32 row_count;
 };
 
+struct VerifyTask
+{
+    u32 expert;
+    u32 row_start;
+    u32 row_count;
+    u32 is_shared;
+};
+
 #if defined(__GFX12__)
 template <int I>
 __device__ __forceinline__ void decode_expert_block(const uint8_t* src, u32 n_blocks, u32 nb, u32 block, u32 b,
@@ -1099,10 +1107,13 @@ __global__ __launch_bounds__(256) void fitq2_moe_decode_wmma_kernel(
 }
 
 // Fused gated activation + input Sylvester Hadamard rotation + decode-plane quantization.
+// If sh_by_tail=true: rows >= sh_threshold use sh_signs (for grouped verify where shared sits at the tail).
+// Otherwise: rows with (row % slots_per_tok == top_k) use sh_signs.
 __global__ void fitq2_act_rot_quant_kernel(const __half* __restrict__ g_buf, const __half* __restrict__ u_buf,
                                            const u32* __restrict__ signs, const u32* __restrict__ sh_signs,
                                            bool has_sh, u32 slots_per_tok, u32 top_k, Planes out, u32 rows,
-                                           u32 interm, int act_type, float act_limit, bool gated)
+                                           u32 interm, int act_type, float act_limit, bool gated,
+                                           bool sh_by_tail = false, u32 sh_threshold = 0)
 {
 #if defined(__GFX12__)
     const u32 id = blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -1121,7 +1132,8 @@ __global__ void fitq2_act_rot_quant_kernel(const __half* __restrict__ g_buf, con
         float gv = gated ? __half2float(g_buf[base + i]) : uv;
         v[i] = eval_gated_act(gv, uv, act_type, act_limit, gated);
     }
-    const u32* sgn = (has_sh && (row % slots_per_tok == top_k)) ? sh_signs : signs;
+    const bool use_sh = has_sh && (sh_by_tail ? (row >= sh_threshold) : (row % slots_per_tok == top_k));
+    const u32* sgn = use_sh ? sh_signs : signs;
     rotate<true>(v, sgn, col);
     int mx = 0;
 #pragma unroll
@@ -1353,6 +1365,347 @@ __global__ void fitq2_moe_scatter_reduce_kernel(const float* __restrict__ out_sl
 #endif
 }
 
+// Single-workgroup GPU expert grouper for multi-token verify & batched decode (bsz 2..16, E <= 512).
+// Groups repeated expert picks across tokens so each active expert (and optional shared expert) is read once.
+__global__ void fitq2_moe_group_small_kernel(const int64_t* __restrict__ sel_experts,
+                                             const void* __restrict__ rw_ptr, bool rw_half,
+                                             const float* __restrict__ sh_scale, VerifyTask* __restrict__ tasks,
+                                             u32* __restrict__ num_tasks, u32* __restrict__ tok_sorted,
+                                             float* __restrict__ w_sorted, u32* __restrict__ inv_order, u32 bsz,
+                                             u32 top_k, u32 num_experts, bool has_sh)
+{
+#if defined(__GFX12__)
+    __shared__ u32 counts[513];
+    __shared__ u32 offsets[514];
+    __shared__ u32 cursor[513];
+    const u32 tid = threadIdx.x;
+    const u32 total_e = num_experts + (has_sh ? 1u : 0u);
+    for (u32 i = tid; i < total_e; i += blockDim.x)
+        counts[i] = 0;
+    __syncthreads();
+
+    const u32 routed_n = bsz * top_k;
+    for (u32 i = tid; i < routed_n; i += blockDim.x)
+        atomicAdd(&counts[(u32)sel_experts[i]], 1u);
+    if (has_sh && tid == 0)
+        counts[num_experts] = bsz;
+    __syncthreads();
+
+    // Parallel wave-ballot + 8-warp prefix scan over total_e <= 513 entries (replaces serial thread-0 loop).
+    __shared__ u32 w_cnt[16];
+    __shared__ u32 w_act[16];
+    const u32 lane = tid & 31u;
+    const u32 warp = tid >> 5;
+    u32 c0 = (tid < total_e) ? counts[tid] : 0u;
+    u32 c1 = (tid + 256u < total_e) ? counts[tid + 256u] : 0u;
+    u32 a0 = c0 ? 1u : 0u;
+    u32 a1 = c1 ? 1u : 0u;
+    auto warp_scan = [](u32 v, u32 lane_id) {
+        for (int st = 1; st < 32; st <<= 1)
+        {
+            u32 n = __shfl_up_sync(0xffffffffu, v, st);
+            if (lane_id >= (u32)st)
+                v += n;
+        }
+        return v;
+    };
+    u32 sc0 = warp_scan(c0, lane), sa0 = warp_scan(a0, lane);
+    u32 sc1 = warp_scan(c1, lane), sa1 = warp_scan(a1, lane);
+    if (lane == 31u)
+    {
+        w_cnt[warp] = sc0;
+        w_act[warp] = sa0;
+        w_cnt[8u + warp] = sc1;
+        w_act[8u + warp] = sa1;
+    }
+    __syncthreads();
+    if (tid == 0)
+    {
+        u32 sum_c = 0u, sum_a = 0u;
+        for (int w = 0; w < 16; w++)
+        {
+            u32 tc = w_cnt[w], ta = w_act[w];
+            w_cnt[w] = sum_c;
+            w_act[w] = sum_a;
+            sum_c += tc;
+            sum_a += ta;
+        }
+        // Tail element e == 512 (only possible when num_experts == 512 && has_sh)
+        if (total_e == 513u)
+        {
+            u32 c_last = counts[512];
+            offsets[512] = sum_c;
+            cursor[512] = sum_c;
+            if (c_last > 0u)
+            {
+                tasks[sum_a++] = {512u, sum_c, c_last, 1u};
+                sum_c += c_last;
+            }
+        }
+        offsets[total_e] = sum_c;
+        *num_tasks = sum_a;
+    }
+    __syncthreads();
+    if (tid < total_e)
+    {
+        u32 off0 = w_cnt[warp] + sc0 - c0;
+        offsets[tid] = off0;
+        cursor[tid] = off0;
+        if (c0 > 0u)
+        {
+            u32 t_idx = w_act[warp] + sa0 - 1u;
+            tasks[t_idx] = {tid, off0, c0, (has_sh && tid == num_experts) ? 1u : 0u};
+        }
+    }
+    if (tid + 256u < total_e && tid + 256u < 512u)
+    {
+        u32 e1 = tid + 256u;
+        u32 off1 = w_cnt[8u + warp] + sc1 - c1;
+        offsets[e1] = off1;
+        cursor[e1] = off1;
+        if (c1 > 0u)
+        {
+            u32 t_idx = w_act[8u + warp] + sa1 - 1u;
+            tasks[t_idx] = {e1, off1, c1, (has_sh && e1 == num_experts) ? 1u : 0u};
+        }
+    }
+    __syncthreads();
+
+    const u32 slots_per_tok = top_k + (has_sh ? 1u : 0u);
+    for (u32 i = tid; i < routed_n; i += blockDim.x)
+    {
+        u32 b = i / top_k;
+        u32 k = i % top_k;
+        u32 e = (u32)sel_experts[i];
+        u32 dst = atomicAdd(&cursor[e], 1u);
+        tok_sorted[dst] = b;
+        w_sorted[dst] = rw_half ? __half2float(((const __half*)rw_ptr)[i]) : ((const float*)rw_ptr)[i];
+        inv_order[b * slots_per_tok + k] = dst;
+    }
+    if (has_sh && tid < bsz)
+    {
+        u32 dst = offsets[num_experts] + tid;
+        tok_sorted[dst] = bsz + tid; // shared-rotated input plane row
+        w_sorted[dst] = sh_scale[tid];
+        inv_order[tid * slots_per_tok + top_k] = dst;
+    }
+#endif
+}
+
+#if defined(__GFX12__)
+template <int CodeI, bool UseSplit, bool IndirectIn>
+__device__ __forceinline__ void verify_wmma_loop(const Fitq2ExpertDesc& d, const Planes& x, u32 n_blocks, u32 nb,
+                                                 u32 block, u32 row, u32 h, float (&f)[8])
+{
+    const TileReader<CodeI> reader(d.src, n_blocks * 8, nb * 8);
+    const u32 wave = threadIdx.x >> 5;
+    const int8_t* plane = UseSplit ? x.hi : x.q8;
+    const float* correction = UseSplit ? x.cb16 : x.cb8;
+    const float s_mult = UseSplit ? 1.f : 256.f;
+    for (u32 b = 0; b < nb; b++)
+    {
+        v2i weights[8];
+#pragma unroll
+        for (int i = 0; i < 8; i++)
+            weights[i] = reader.read(block * 8 + wave, b * 8 + i);
+        size_t off = ((size_t)row * nb + b) * 128 + h * 8;
+        v8i acc = {};
+#pragma unroll
+        for (int i = 0; i < 8; i++)
+        {
+            v2i a = *(const v2i*)(plane + off + i * 16);
+            acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, weights[i], true, a, acc, false);
+        }
+        if constexpr (UseSplit)
+        {
+            v8i low = {};
+#pragma unroll
+            for (int i = 0; i < 8; i++)
+            {
+                v2i z = *(const v2i*)(x.lo + off + i * 16);
+                low = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, weights[i], false, z, low, false);
+            }
+            acc = acc * 256 + low;
+        }
+        u32 idx = row * nb + b;
+        float s = x.sx[idx] * s_mult;
+        float c = correction[idx] * d.centre;
+#pragma unroll
+        for (int j = 0; j < 8; j++)
+            f[j] += float(acc[j]) * s - c;
+    }
+}
+#endif
+
+// Single-tile (<=16 rows) expert-grouped WMMA kernel for DFlash2 verify & batched decode (2..16 tokens).
+// Decodes each active expert once into Wave32 registers and multiplies all matching tokens in one WMMA pass.
+template <bool DualProj, bool IndirectIn, bool OutHalf, bool AllowSplit>
+__global__ __launch_bounds__(256) void fitq2_moe_verify_wmma_kernel(
+    const VerifyTask* __restrict__ tasks, const u32* __restrict__ num_tasks_ptr,
+    const Fitq2ExpertDesc* __restrict__ primary_descs, const Fitq2ExpertDesc* __restrict__ second_descs,
+    const Fitq2ExpertDesc* __restrict__ sh_primary, const Fitq2ExpertDesc* __restrict__ sh_second,
+    const u32* __restrict__ tok_sorted, const float* __restrict__ w_sorted, Planes x, void* __restrict__ out_a,
+    void* __restrict__ out_b, u32 n_blocks, u32 nb)
+{
+#if defined(__GFX12__)
+    const u32 num_tasks = *num_tasks_ptr;
+    const u32 total_per_proj = num_tasks * n_blocks;
+    const u32 total_groups = (DualProj ? 2u : 1u) * total_per_proj;
+    if (blockIdx.x >= total_groups)
+        return;
+
+    const bool is_second = DualProj && (blockIdx.x >= total_per_proj);
+    const u32 local_id = is_second ? (blockIdx.x - total_per_proj) : blockIdx.x;
+    const u32 tile_id = local_id / n_blocks;
+    const u32 block = local_id % n_blocks;
+    const VerifyTask task = tasks[tile_id];
+    const u32 rc = task.row_count;
+    const u32 r0 = task.row_start;
+    const Fitq2ExpertDesc d = task.is_shared
+                                  ? (is_second ? sh_second[0] : sh_primary[0])
+                                  : (is_second ? second_descs : primary_descs)[task.expert];
+
+    __shared__ u32 sm_tok[16];
+    if constexpr (IndirectIn)
+    {
+        if (threadIdx.x < rc)
+            sm_tok[threadIdx.x] = tok_sorted[r0 + threadIdx.x];
+        __syncthreads();
+    }
+
+    const u32 lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const u32 r = lane & 15, h = lane >> 4;
+    const bool use_split = AllowSplit && (d.split != 0);
+    const u32 local_m = mn(r, rc - 1);
+    const u32 row = IndirectIn ? sm_tok[local_m] : (r0 + local_m);
+
+    float f[8] = {};
+    if (!use_split)
+    {
+        if (d.code == 6)
+            verify_wmma_loop<6, false, IndirectIn>(d, x, n_blocks, nb, block, row, h, f);
+        else if (d.code == 8)
+            verify_wmma_loop<8, false, IndirectIn>(d, x, n_blocks, nb, block, row, h, f);
+        else if (d.code == 7)
+            verify_wmma_loop<7, false, IndirectIn>(d, x, n_blocks, nb, block, row, h, f);
+        else if (d.code == 11)
+            verify_wmma_loop<11, false, IndirectIn>(d, x, n_blocks, nb, block, row, h, f);
+        else
+        {
+            for (u32 b = 0; b < nb; b++)
+            {
+                v2i weights[8];
+                decode_expert_any(d, n_blocks, nb, block, b, weights, Codes{});
+                size_t off = ((size_t)row * nb + b) * 128 + h * 8;
+                v8i acc = {};
+#pragma unroll
+                for (int i = 0; i < 8; i++)
+                {
+                    v2i a = *(const v2i*)(x.q8 + off + i * 16);
+                    acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, weights[i], true, a, acc, false);
+                }
+                u32 idx = row * nb + b;
+                float s = x.sx[idx] * 256.f;
+                float c = x.cb8[idx] * d.centre;
+#pragma unroll
+                for (int j = 0; j < 8; j++)
+                    f[j] += float(acc[j]) * s - c;
+            }
+        }
+    }
+    else if constexpr (AllowSplit)
+    {
+        if (d.code == 11)
+            verify_wmma_loop<11, true, IndirectIn>(d, x, n_blocks, nb, block, row, h, f);
+        else
+        {
+            for (u32 b = 0; b < nb; b++)
+            {
+                v2i weights[8];
+                decode_expert_any(d, n_blocks, nb, block, b, weights, Codes{});
+                size_t off = ((size_t)row * nb + b) * 128 + h * 8;
+                v8i acc = {}, low = {};
+#pragma unroll
+                for (int i = 0; i < 8; i++)
+                {
+                    v2i a = *(const v2i*)(x.hi + off + i * 16);
+                    acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, weights[i], true, a, acc, false);
+                }
+#pragma unroll
+                for (int i = 0; i < 8; i++)
+                {
+                    v2i z = *(const v2i*)(x.lo + off + i * 16);
+                    low = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, weights[i], false, z, low, false);
+                }
+                acc = acc * 256 + low;
+                u32 idx = row * nb + b;
+                float s = x.sx[idx];
+                float c = x.cb16[idx] * d.centre;
+#pragma unroll
+                for (int j = 0; j < 8; j++)
+                    f[j] += float(acc[j]) * s - c;
+            }
+        }
+    }
+
+    __shared__ float part[16][128];
+    if (r < rc)
+    {
+#pragma unroll
+        for (int j = 0; j < 8; j++)
+            part[r][wave * 16 + h * 8 + j] = f[j];
+    }
+    __syncthreads();
+
+    const u32 col = block * 128 + lane * 4;
+    void* dst = is_second ? out_b : out_a;
+    for (u32 m = wave; m < rc; m += 8)
+    {
+        float v[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+            v[j] = part[m][lane * 4 + j] * (d.unit * d.scale[col + j]);
+        rotate<false>(v, d.signs, col);
+        if constexpr (!IndirectIn)
+        {
+            float rw = w_sorted[r0 + m];
+#pragma unroll
+            for (int j = 0; j < 4; j++)
+                v[j] *= rw;
+        }
+        store_output(dst, OutHalf, (size_t)(r0 + m) * n_blocks * 128 + col, v);
+    }
+#endif
+}
+
+// Deterministic zero-atomic gather-reduce for grouped verify (u32 inv_order).
+__global__ void fitq2_moe_verify_reduce_kernel(const float* __restrict__ out_slots,
+                                               const u32* __restrict__ inv_order, float* __restrict__ out, u32 bsz,
+                                               u32 slots_per_tok, u32 h_out)
+{
+#if defined(__GFX12__)
+    const u32 id = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const u32 nb = h_out / 128;
+    const u32 lane = threadIdx.x & 31;
+    if (id >= bsz * nb)
+        return;
+    const u32 t = id / nb;
+    const u32 col4 = (id % nb) * 32 + lane;
+    const u32 stride4 = h_out / 4;
+    float4 acc = {};
+    for (u32 k = 0; k < slots_per_tok; k++)
+    {
+        u32 slot = inv_order[(size_t)t * slots_per_tok + k];
+        float4 e = ((const float4*)out_slots)[(size_t)slot * stride4 + col4];
+        acc.x += e.x;
+        acc.y += e.y;
+        acc.z += e.z;
+        acc.w += e.w;
+    }
+    ((float4*)out)[(size_t)t * stride4 + col4] = acc;
+#endif
+}
+
 struct MoeScratch
 {
     Tensor hi_gu, lo_gu, q8_gu, sx_gu, cb16_gu, cb8_gu;
@@ -1362,9 +1715,11 @@ struct MoeScratch
     Tensor parts, counts;
     Tensor tasks, num_tiles;
     Tensor sel_zeros, sh_scale;
+    Tensor v_tasks, v_tok, v_w, v_inv;
     Tensor gemv_parts, gemv_counts;
     int64_t gu_mk = 0, gu_mb = 0, act_mi = 0, d_mb = 0, out_mh = 0, parts_elems = 0, counts_slots = 0, task_cap = 0;
     int64_t gemv_parts_elems = 0, gemv_counts_slots = 0, sel_zeros_cap = 0, sh_scale_cap = 0;
+    int64_t v_task_cap = 0, v_slot_cap = 0;
 
     Planes ensure_gu(const at::TensorOptions& opt, int64_t rows, int64_t k)
     {
@@ -1465,6 +1820,24 @@ struct MoeScratch
             sh_scale_cap = n;
         }
         return sh_scale.data_ptr<float>();
+    }
+
+    void ensure_verify(const at::TensorOptions& opt, int64_t max_tasks, int64_t max_slots)
+    {
+        if (v_task_cap < max_tasks)
+        {
+            v_tasks = at::empty({max_tasks * (int64_t)sizeof(VerifyTask)}, opt.dtype(at::kByte));
+            v_task_cap = max_tasks;
+        }
+        if (!num_tiles.defined())
+            num_tiles = at::empty({1}, opt.dtype(at::kInt));
+        if (v_slot_cap < max_slots)
+        {
+            v_tok = at::empty({max_slots}, opt.dtype(at::kInt));
+            v_w = at::empty({max_slots}, opt.dtype(at::kFloat));
+            v_inv = at::empty({max_slots}, opt.dtype(at::kInt));
+            v_slot_cap = max_slots;
+        }
     }
 
     void ensure_gemv(const at::TensorOptions& opt, int64_t slots, int64_t m)
@@ -1656,18 +2029,67 @@ void fitq2_moe_decode(Tensor x, Tensor selected_experts, Tensor routing_weights,
         quant_blocks<<<fitq2_pad_grid((x.numel() + 1023) / 1024, 8), 256, 0, ctx.stream>>>(in, x_gu);
     }
 
-    // 2. Device-routed gate + up WMMA (+ optional fused shared expert).
     const u32 n_blocks_i = interm / 128;
+    const u32 n_blocks_h = h_out / 128;
+    const u32 nb_d = interm / 128;
+    const auto* gate_ptr = gated ? (const Fitq2ExpertDesc*)gate_table->data_ptr() : nullptr;
+    const auto* up_ptr = (const Fitq2ExpertDesc*)up_table.data_ptr();
+    const auto* down_ptr = (const Fitq2ExpertDesc*)down_table.data_ptr();
+    const int64_t* sel_ptr = selected_experts.data_ptr<int64_t>();
+
+    // Multi-token path (bsz 2..16, E <= 512): group repeated expert picks on device so each active expert
+    // (and optional shared expert) is read once and multiplied across all matching tokens in one WMMA pass.
+    if (bsz >= 2 && num_experts <= 512)
+    {
+        const int max_tasks = std::min(bsz * top_k, num_experts) + (has_sh ? 1 : 0);
+        sc.ensure_verify(opt, max_tasks, slots);
+        fitq2_moe_group_small_kernel<<<1, 256, 0, ctx.stream>>>(
+            sel_ptr, routing_weights.data_ptr(), routing_weights.scalar_type() == at::kHalf, sh_scale_ptr,
+            (VerifyTask*)sc.v_tasks.data_ptr(), (u32*)sc.num_tiles.data_ptr(), (u32*)sc.v_tok.data_ptr(),
+            sc.v_w.data_ptr<float>(), (u32*)sc.v_inv.data_ptr(), (u32)bsz, (u32)top_k, (u32)num_experts, has_sh);
+
+        const u32 gu_grid = (u32)((gated ? 2 : 1) * max_tasks) * n_blocks_i;
+        if (gated)
+        {
+            fitq2_moe_verify_wmma_kernel<true, true, true, true><<<fitq2_pad_grid(gu_grid, 8), 256, 0, ctx.stream>>>(
+                (const VerifyTask*)sc.v_tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), gate_ptr, up_ptr,
+                sh_gate_ptr, sh_up_ptr, (const u32*)sc.v_tok.data_ptr(), nullptr, x_gu, sc.g_buf.data_ptr(),
+                sc.u_buf.data_ptr(), n_blocks_i, nb_in);
+        }
+        else
+        {
+            fitq2_moe_verify_wmma_kernel<false, true, true, true><<<fitq2_pad_grid(gu_grid, 8), 256, 0, ctx.stream>>>(
+                (const VerifyTask*)sc.v_tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), up_ptr, nullptr,
+                sh_up_ptr, nullptr, (const u32*)sc.v_tok.data_ptr(), nullptr, x_gu, sc.u_buf.data_ptr(), nullptr,
+                n_blocks_i, nb_in);
+        }
+
+        const u32 act_waves = (u32)slots * n_blocks_i;
+        fitq2_act_rot_quant_kernel<<<fitq2_pad_grid((act_waves + 7) / 8, 8), 256, 0, ctx.stream>>>(
+            (const __half*)sc.g_buf.data_ptr(), (const __half*)sc.u_buf.data_ptr(), sgn_down, sgn_sh_down, has_sh,
+            slots_per_tok, top_k, x_d, slots, interm, act_type, act_limit, gated, true, (u32)(bsz * top_k));
+
+        const u32 dn_grid = (u32)max_tasks * n_blocks_h;
+        fitq2_moe_verify_wmma_kernel<false, false, false, true><<<fitq2_pad_grid(dn_grid, 8), 256, 0, ctx.stream>>>(
+            (const VerifyTask*)sc.v_tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), down_ptr, nullptr,
+            sh_down_ptr, nullptr, nullptr, sc.v_w.data_ptr<float>(), x_d, sc.out_slots.data_ptr(), nullptr,
+            n_blocks_h, nb_d);
+
+        const u32 red_waves = (u32)bsz * n_blocks_h;
+        fitq2_moe_verify_reduce_kernel<<<fitq2_pad_grid((red_waves + 7) / 8, 8), 256, 0, ctx.stream>>>(
+            sc.out_slots.data_ptr<float>(), (const u32*)sc.v_inv.data_ptr(), out.data_ptr<float>(), (u32)bsz,
+            (u32)slots_per_tok, h_out);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return;
+    }
+
+    // 2. Single-token device-routed gate + up WMMA (+ optional fused shared expert).
     const u32 gu_out_blocks = (gated ? 2u : 1u) * (u32)slots * n_blocks_i;
     u32 sk_gu = 1;
     while (sk_gu * gu_out_blocks < 256 && sk_gu * 2 <= nb_in && nb_in % (sk_gu * 2) == 0)
         sk_gu *= 2;
     if (sk_gu > 1)
         sc.ensure_merge(opt, gu_out_blocks, sk_gu);
-    const auto* gate_ptr = gated ? (const Fitq2ExpertDesc*)gate_table->data_ptr() : nullptr;
-    const auto* up_ptr = (const Fitq2ExpertDesc*)up_table.data_ptr();
-    const auto* down_ptr = (const Fitq2ExpertDesc*)down_table.data_ptr();
-    const int64_t* sel_ptr = selected_experts.data_ptr<int64_t>();
     if (gated)
     {
         fitq2_moe_decode_wmma_kernel<true, true><<<fitq2_pad_grid(gu_out_blocks * sk_gu, 8), 256, 0, ctx.stream>>>(
@@ -1692,8 +2114,6 @@ void fitq2_moe_decode(Tensor x, Tensor selected_experts, Tensor routing_weights,
         slots_per_tok, top_k, x_d, slots, interm, act_type, act_limit, gated);
 
     // 4. Device-routed weighted down WMMA (target 256 workgroups = 2048 waves across 64 CUs).
-    const u32 n_blocks_h = h_out / 128;
-    const u32 nb_d = interm / 128;
     const u32 dn_out_blocks = (u32)slots * n_blocks_h;
     u32 sk_dn = 1;
     while (sk_dn * dn_out_blocks < 256 && sk_dn * 2 <= nb_d && nb_d % (sk_dn * 2) == 0)
@@ -1963,6 +2383,8 @@ Fitq2GemvPlan::Fitq2GemvPlan(const Tensors& src, const Tensors& scales, const Te
         keep_refs.push_back(scales[j]);
         keep_refs.push_back(signs[j]);
     }
+    const char* sk_env = std::getenv("EXL3_FITQ2_MAX_SK");
+    const u32 max_sk_cfg = (sk_env && sk_env[0]) ? (u32)std::max(1, std::atoi(sk_env)) : 4u;
     const int target = k >= 16384 ? 384 : (total <= 2048 ? 128 : 256);
     u32 sl = 0, grp_sum = 0;
     for (size_t j = 0; j < size; j++)
@@ -1984,7 +2406,8 @@ Fitq2GemvPlan::Fitq2GemvPlan(const Tensors& src, const Tensors& scales, const Te
                 if (g.blocks % (ng - d) == 0) { ng -= d; break; }
             }
         }
-        g.groups = std::min(ng, g.blocks * (u32)nb);
+        u32 sk_cap = (g.blocks >= 16) ? std::min<u32>((u32)nb, max_sk_cfg) : (u32)nb;
+        g.groups = std::min(ng, g.blocks * sk_cap);
         g.first = grp_sum;
         grp_sum += g.groups;
         g.base = sl;

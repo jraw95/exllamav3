@@ -10,6 +10,7 @@
 #if defined(USE_ROCM)
     #include "rocm/wmma_gemm.cuh"
     #include "rocm/hgemm_narrow_rdna.cuh"
+    #include "rocm/hgemm_skinny_rdna.cuh"
 #endif
 
 /*
@@ -72,6 +73,11 @@ static void hgemm_gemmex_impl
 #if defined(USE_ROCM)
     // RDNA: narrow outputs at decode-class row counts on a split-K GEMV (rocm/hgemm_narrow_rdna.cuh)
     if (hgemm_narrow_try(a_ptr, b_ptr, c.data_ptr(), output_fp32, size_m, size_k, size_n, c_stride_m, a.get_device(), stream))
+        return;
+
+    // RDNA4 (gfx12): skinny-M (1..16) FP16 WMMA GEMM for FP32 outputs and wide FP16 projections
+    if (a.is_contiguous() && b.is_contiguous() &&
+        hgemm_skinny_wmma_try(a_ptr, b_ptr, c.data_ptr(), output_fp32, size_m, size_k, size_n, c_stride_m, a.get_device(), stream))
         return;
 
     // RDNA: the WMMA GEMM (rocm/wmma_gemm.cu) for the shapes its per-arch table routes there, mainly fp32

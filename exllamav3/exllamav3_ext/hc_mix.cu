@@ -1,5 +1,6 @@
 #include <cuda_fp16.h>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include "hc_mix.cuh"
 #include <c10/cuda/CUDAGuard.h>
@@ -1266,15 +1267,11 @@ void gr_finalize_decode_kernel
     }
 }
 
-#if !defined(USE_ROCM)
-
-// Tensor-Core decode path for R in [2, GR_DECODE_MAX_R] on sm_80+ (Ampere+):
+// Tensor-Core decode path for R >= 2:
 //   1. gr_norm_decode_kernel: optional in-place folded hc_apply, exact fp32 per-stream RMS norm,
 //      and fp16 normed_h = streams * rmr * w (fits in L2: 128 KB at R=8, D=2048).
-//   2. gr_dots_decode_mma_kernel: fp16 mma.sync.m16n8k16 over fn (100% coalesced 128B cs loads)
-//      with deterministic fixed-order warp reduction into dots (R, M + 1, H).
-//   3. gr_finalize_decode_mma_kernel: fp16 mma.sync.m16n8k16 over upt (100% coalesced 256B cs
-//      loads, byte_perm transpose into bank-free smem), sigmoid(g) * normed_h, mean across H.
+//   2. CUDA sm_80+: gr_dots_decode_mma_kernel + gr_finalize_decode_mma_kernel (PTX mma.m16n8k16).
+//   3. ROCm gfx12: gr_dots_decode_wmma_rocm_kernel + gr_finalize_decode_wmma_rocm_kernel (WMMA f16->f32).
 
 constexpr int GR_MAX_DEVICES = 32;
 
@@ -1286,14 +1283,19 @@ static inline int gr_decode_mma_min_r(int device)
         const char* e = std::getenv("EXL3_GR_DECODE_MMA");
         mode = (e && e[0] == '0') ? 0 : 1;
     }
-    if (!mode) return GR_DECODE_MAX_R + 1;
+    if (!mode) return 999;
     static int min_r[GR_MAX_DEVICES];
     static bool cc_known[GR_MAX_DEVICES];
-    if (device < 0 || device >= GR_MAX_DEVICES) return GR_DECODE_MAX_R + 1;
+    if (device < 0 || device >= GR_MAX_DEVICES) return 999;
     if (!cc_known[device])
     {
+#if defined(USE_ROCM)
+        const auto* prop = at::cuda::getDeviceProperties(device);
+        min_r[device] = (std::strncmp(prop->gcnArchName, "gfx12", 5) == 0) ? 2 : 999;
+#else
         int major = at::cuda::getDeviceProperties(device)->major;
-        min_r[device] = (major >= 10) ? 3 : ((major >= 8) ? 2 : (GR_DECODE_MAX_R + 1));
+        min_r[device] = (major >= 10) ? 3 : ((major >= 8) ? 2 : 999);
+#endif
         cc_known[device] = true;
     }
     return min_r[device];
@@ -1308,7 +1310,7 @@ static half* gr_get_norm_buf(int device, size_t need_elems)
     if (caps[device] < need_elems)
     {
         if (ptrs[device]) cudaFree(ptrs[device]);
-        size_t alloc_elems = std::max(need_elems, (size_t) (8 * 4 * 4096));
+        size_t alloc_elems = std::max(need_elems, (size_t) (16 * 4 * 4096));
         cuda_check(cudaMalloc(&ptrs[device], alloc_elems * sizeof(half)));
         caps[device] = alloc_elems;
     }
@@ -1415,6 +1417,8 @@ void gr_norm_decode_kernel
         out4[c] = pk;
     }
 }
+
+#if !defined(USE_ROCM)
 
 template <int H, int NWARPS>
 __global__ __launch_bounds__(NWARPS * 32)
@@ -2321,6 +2325,7 @@ void hc_apply
 
 #if defined(USE_ROCM)
     #include "rocm/gr_dots_rdna.cuh"
+    #include "rocm/gr_wmma_rdna.cuh"
 #endif
 
 void gr_mix
@@ -2390,11 +2395,18 @@ void gr_mix
     const half* w_p = (const half*) w.data_ptr();
 
     const size_t smem_dec = (size_t) (R * LR + R * 4) * sizeof(float);
+#if defined(USE_ROCM)
+    const size_t smem_wmma = (size_t) R * (LR + 8) * sizeof(half);
+    const bool rocm_wmma = R >= gr_decode_mma_min_r(streams.device().index()) && R <= 16 &&
+                           (D % 64 == 0) && (LR >= 16) && (LR % 16 == 0) && smem_wmma <= 32 * 1024;
+    const bool fast = rocm_wmma || (R <= GR_DECODE_MAX_R && LR > 0 && (LR % 2 == 0) && smem_dec <= 48 * 1024);
+#else
     const bool fast = R <= GR_DECODE_MAX_R && LR > 0 && (LR % 2 == 0) && smem_dec <= 48 * 1024;
+#endif
     const bool fold_fast = fast && yp_p != nullptr;
     if (yp_p != nullptr && !fold_fast)
     {
-        // Flush deferred apply on paths that don't fuse it (ROCm, R > GR_DECODE_MAX_R, LR == 0, odd LR, >48 KB smem)
+        // Flush deferred apply on paths that don't fuse it (R > max decode, LR == 0, odd LR, >48 KB smem)
         hc_apply(streams, y_prev.value(), post_prev.value(), c10::nullopt, c10::nullopt, c10::nullopt);
         yp_p = nullptr;
         pp_p = nullptr;
@@ -2410,7 +2422,48 @@ void gr_mix
         void* mix_p = mixed.data_ptr();
         const bool hout = mixed.dtype() == at::kHalf;
 
-#if !defined(USE_ROCM)
+#if defined(USE_ROCM)
+        if (rocm_wmma)
+        {
+            half* norm_p = gr_get_norm_buf(streams.device().index(), (size_t) R * 4 * D);
+            dim3 grid_n(4, R);
+            if (fold_fast)
+            {
+                if (yp_half)
+                    gr_norm_decode_kernel<4, false, true, half><<<grid_n, 256, 0, stream>>>
+                        (s_p, nullptr, w_p, (const half*) yp_p, pp_p, norm_p, D, (float) rms_eps);
+                else
+                    gr_norm_decode_kernel<4, false, true, float><<<grid_n, 256, 0, stream>>>
+                        (s_p, nullptr, w_p, (const float*) yp_p, pp_p, norm_p, D, (float) rms_eps);
+            }
+            else if (ws_p)
+            {
+                gr_norm_decode_kernel<4, true, false, float><<<grid_n, 256, 0, stream>>>
+                    (s_p, ws_p, w_p, nullptr, nullptr, norm_p, D, (float) rms_eps);
+            }
+            else
+            {
+                gr_norm_decode_kernel<4, false, false, float><<<grid_n, 256, 0, stream>>>
+                    (s_p, nullptr, w_p, nullptr, nullptr, norm_p, D, (float) rms_eps);
+            }
+            cuda_check(cudaPeekAtLastError());
+
+            const int grid_dm = ((M + 7) / 8) * 4;
+            gr_dots_decode_wmma_rocm_kernel<4, 8><<<grid_dm, 256, 0, stream>>>
+                (norm_p, fn_p, dots_p, M, D, R);
+            cuda_check(cudaPeekAtLastError());
+
+            const int grid_fm = D / 16;
+            if (hout)
+                gr_finalize_decode_wmma_rocm_kernel<4, true><<<grid_fm, 128, smem_wmma, stream>>>
+                    (norm_p, dots_p, up_p, post_p, mix_p, D, LR, R);
+            else
+                gr_finalize_decode_wmma_rocm_kernel<4, false><<<grid_fm, 128, smem_wmma, stream>>>
+                    (norm_p, dots_p, up_p, post_p, mix_p, D, LR, R);
+            cuda_check(cudaPeekAtLastError());
+            return;
+        }
+#else
         const size_t smem_mma = (size_t) R * (LR + 8) * sizeof(half);
         if (R >= gr_decode_mma_min_r(streams.device().index()) && (D % 64 == 0) && (LR % 16 == 0) && smem_mma <= 32 * 1024)
         {
