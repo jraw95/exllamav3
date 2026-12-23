@@ -532,12 +532,14 @@ def causal_conv1d_update(
     params: dict = None,
     token_major: bool = False,
     incremental: bool = False,
+    out: torch.Tensor | None = None,
 ):
     """
     token_major: mixed_qkv is the (bsz, seqlen, dim) projection output (fp16/bf16/fp32) read
-    in place by the Triton kernel; output is (bsz, seqlen, dim) bf16 either way.
+    in place; output is (bsz, seqlen, dim) bf16 either way.
     incremental: a later step of a history pass fed one step at a time (the window is the tail of
-    the ring, see conv1d_update_kernel); CUDA path only
+    the ring, see conv1d_update_kernel); CUDA path only.
+    out: optional preallocated (bsz, seqlen, dim) bf16 output tensor (e.g. staged_conv).
     """
     if token_major:
         bsz, seqlen, dim = mixed_qkv.shape
@@ -554,17 +556,20 @@ def causal_conv1d_update(
     else:
         dummy_slots = False
 
+    cuda_tm_ok = token_major and mixed_qkv.dtype in (torch.half, torch.float)
+    cuda_cm_ok = (not token_major) and mixed_qkv.dtype == torch.bfloat16
     if (
-        not token_major and
+        (cuda_cm_ok or cuda_tm_ok) and
         mixed_qkv.is_cuda and
+        mixed_qkv.is_contiguous() and
         seqlen <= MAX_CUDA_SEQLEN and
         conv1d_weight.shape[-1] <= MAX_CUDA_K and
-        mixed_qkv.dtype == torch.bfloat16 and
         conv_state.dtype == torch.bfloat16 and
         conv1d_weight.dtype == torch.bfloat16 and
         (conv1d_bias is None or conv1d_bias.dtype == torch.bfloat16)
     ):
-        out = torch.empty((bsz, seqlen, dim), dtype = torch.bfloat16, device = mixed_qkv.device)
+        if out is None:
+            out = torch.empty((bsz, seqlen, dim), dtype = torch.bfloat16, device = mixed_qkv.device)
         ext.cuda_causal_conv1d_update(
             mixed_qkv,
             conv_state,
@@ -575,13 +580,15 @@ def causal_conv1d_update(
             True,
             history,
             incremental,
+            None,
+            token_major,
         )
         return out
 
     assert not incremental, "incremental conv steps need the CUDA conv kernel (bf16, channel-major, short)"
     if dummy_slots:
         recurrent_slots = buffered_arange(bsz, mixed_qkv.device)
-    mixed_qkv = causal_conv1d_update_slotted_triton(
+    res = causal_conv1d_update_slotted_triton(
         mixed_qkv,
         conv_state,
         recurrent_slots,
@@ -592,5 +599,7 @@ def causal_conv1d_update(
         token_major = token_major,
         out_dtype = torch.bfloat16,
     )
-
-    return mixed_qkv
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res

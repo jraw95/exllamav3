@@ -203,7 +203,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("ple_gate", &ple_gate, "ple_gate");
     m.def("ple_forward_streams", &ple_forward_streams, "ple_forward_streams");
     m.def("ple_forward_streams_fused", &ple_forward_streams_fused, "ple_forward_streams_fused");
-    m.def("ple_forward_streams_decode", &ple_forward_streams_decode, "ple_forward_streams_decode");
+    m.def("ple_forward_streams_decode", &ple_forward_streams_decode, "ple_forward_streams_decode",
+          py::arg("streams"), py::arg("emb"), py::arg("key_w"), py::arg("value_w"),
+          py::arg("norm_key_w"), py::arg("norm_query_w"), py::arg("norm_conv_w"), py::arg("conv_w"),
+          py::arg("conv_state"), py::arg("key_buf"), py::arg("val_buf"),
+          py::arg("rms_eps"), py::arg("norm_bias"), py::arg("gate_scale"),
+          py::arg("conv_dilation"), py::arg("keep_scale"), py::arg("save_history") = false);
     m.def("ngram_hash_cpu", &ngram_hash_cpu, "ngram_hash_cpu");
     m.def("ngram_gather_cpu", &ngram_gather_cpu, "ngram_gather_cpu");
     m.def("ngram_gather_start_cpu", &ngram_gather_start_cpu, "ngram_gather_start_cpu");
