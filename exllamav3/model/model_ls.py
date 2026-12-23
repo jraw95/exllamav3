@@ -719,6 +719,26 @@ class Model_LSMixin(ABC):
                 if self.fwd_modules[i][0].caps.get("logits_output"):
                     end = i
                     break
+        if end > 1 and getattr(self, "caps", {}).get("dflash_draft"):
+            from .hip_graph import DraftHipGraphCache, is_draft_graph_enabled
+            graph_cache = getattr(self, "_draft_hip_graph_cache", None)
+            if graph_cache is not None or is_draft_graph_enabled():
+                if graph_cache is None:
+                    graph_cache = DraftHipGraphCache()
+                    self._draft_hip_graph_cache = graph_cache
+                x = self.run_section(x, params, 0, 1, False)
+                x = self.fwd_modules[1][0].prepare_for_device(x, params)
+                out = graph_cache.run(self, x, params, 1, end)
+                if out is not None:
+                    return out
+                x = self.run_section(x, params, 1, end, False)
+                hc_flush(params)
+                params.pop("_gr_export_next", None)
+                params.pop("resid_defer", None)
+                pending = params.pop("resid_pending", None)
+                if pending is not None:
+                    x += pending
+                return x
         x = self.run_section(x, params, 0, end, False)
         hc_flush(params)
         params.pop("_gr_export_next", None)

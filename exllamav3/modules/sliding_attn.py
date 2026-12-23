@@ -1131,6 +1131,11 @@ class SlidingAttention(Module):
         """Per-row page shift when the window run reaches the end of the state buffer, cached
         per-slot block table, and the in-state sequence lengths for a decode step. The lengths are
         the same for every layer with this state size, so a step uploads them once per device."""
+        prepped = params.get("_swa_prepped")
+        if prepped is not None:
+            hit = prepped.get(id(self))
+            if hit is not None:
+                return hit
         S = self.kv_state_size
         pps = S // PAGE_SIZE
         positions_l = []

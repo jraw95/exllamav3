@@ -116,12 +116,50 @@ class DFlashConfig(Config):
         return self.sliding_window - 1, 0 if causal else self.sliding_window - 1
 
 
+def dflash_project_target_hidden(
+    model: Model,
+    target_hidden: list,
+    max_length: int | None = None,
+) -> torch.Tensor:
+    """
+    Project target-model tap hidden states through the DFlash encoder (reorder, device move,
+    concat + fc + hidden_norm, or stack for per-layer context drafters). Position-independent along
+    dim 1, so the generator can overlap this projection with the verify-pass host sync and slice
+    to accepted lengths afterward.
+    """
+    # Target states arrive in layer execution order. Reorder them only when the checkpoint's
+    # projection expects a different target_layer_ids order.
+    target_layer_ids = getattr(model.config, "target_layer_ids", None)
+    if target_layer_ids and target_layer_ids != sorted(target_layer_ids):
+        source_idx = {layer_id: idx for idx, layer_id in enumerate(sorted(target_layer_ids))}
+        target_hidden = [target_hidden[source_idx[layer_id]] for layer_id in target_layer_ids]
+
+    # May update a few redundant tokens when batching, but we'd never draft longer than the cache length
+    if max_length is not None:
+        target_hidden = [t[:, :max_length] for t in target_hidden]
+
+    # Ensure all state snapshots are on the same device
+    device = model.input_layer.device
+    target_hidden = [to_device(t, device) for t in target_hidden]
+
+    # Projection concatenated states to hidden size, once; or the stacked taps, for per-layer contexts
+    layer_context = getattr(model, "layer_context", None)
+    if layer_context is None:
+        target_hidden = torch.cat(target_hidden, dim = -1)
+        target_hidden = model.input_layer.proj.forward(target_hidden, {}, out_dtype = torch.half)
+        target_hidden = model.input_layer.norm.forward(target_hidden, {}, out_dtype = torch.half)
+    else:
+        target_hidden = torch.stack(target_hidden, dim = 2)
+    return target_hidden
+
+
 def dflash_update_kv_from_target(
     model: Model,
     target_hidden: list,
     cache: Cache,
     params: dict,
     lengths: list[int] = None,
+    projected_hidden: torch.Tensor | None = None,
 ):
     """
     Update a DFlash-style draft's K/V cache with hidden states extracted from the target model.
@@ -137,32 +175,21 @@ def dflash_update_kv_from_target(
         "block_table": torch.Tensor
         "cache_seqlens": torch.Tensor
     """
-
-    # Target states arrive in layer execution order. Reorder them only when the checkpoint's
-    # projection expects a different target_layer_ids order.
-    target_layer_ids = getattr(model.config, "target_layer_ids", None)
-    if target_layer_ids and target_layer_ids != sorted(target_layer_ids):
-        source_idx = {layer_id: idx for idx, layer_id in enumerate(sorted(target_layer_ids))}
-        target_hidden = [target_hidden[source_idx[layer_id]] for layer_id in target_layer_ids]
-
-    # May update a few redundant tokens when batching, but we'd never draft longer than the cache length
+    max_length = None
     if lengths is not None:
+        if not lengths:
+            return
         max_length = max(lengths)
-        target_hidden = [t[:, :max_length] for t in target_hidden]
+        if max_length <= 0:
+            return
 
-    # Ensure all state snapshots are on the same device
-    device = model.input_layer.device
-    for i in range(len(target_hidden)):
-        target_hidden[i] = to_device(target_hidden[i], device)
-
-    # Projection concatenated states to hidden size, once; or the stacked taps, for per-layer contexts
     layer_context = getattr(model, "layer_context", None)
-    if layer_context is None:
-        target_hidden = torch.cat(target_hidden, dim = -1)
-        target_hidden = model.input_layer.proj.forward(target_hidden, {}, out_dtype = torch.half)
-        target_hidden = model.input_layer.norm.forward(target_hidden, {}, out_dtype = torch.half)
+    if projected_hidden is not None:
+        target_hidden = projected_hidden[:, :max_length] if max_length is not None else projected_hidden
+        if not target_hidden.is_contiguous():
+            target_hidden = target_hidden.contiguous()
     else:
-        target_hidden = torch.stack(target_hidden, dim = 2)
+        target_hidden = dflash_project_target_hidden(model, target_hidden, max_length = max_length)
 
     bsz, target_seqlen = target_hidden.shape[:2]
     params["target_hidden_cc"] = target_hidden
@@ -361,14 +388,23 @@ class DFlashModel(Model):
         self.input_layer.attached_model = weakref.ref(target)
 
 
+    def project_target_hidden(
+        self,
+        target_hidden: list,
+        max_length: int | None = None,
+    ) -> torch.Tensor:
+        return dflash_project_target_hidden(self, target_hidden, max_length = max_length)
+
+
     def update_kv_from_target(
         self,
         target_hidden: list,
         cache: Cache,
         params: dict,
         lengths: list[int] = None,
+        projected_hidden: torch.Tensor | None = None,
     ):
-        dflash_update_kv_from_target(self, target_hidden, cache, params, lengths)
+        dflash_update_kv_from_target(self, target_hidden, cache, params, lengths, projected_hidden = projected_hidden)
 
 
     def sample_from_state(

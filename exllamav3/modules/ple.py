@@ -334,6 +334,9 @@ class PLELayer(Module):
         self._dec_key_buf = None
         self._dec_val_buf = None
         self._dec_history = None
+        self._dec_kv_w_ptr = None
+        self._dec_kv_key_w = None
+        self._dec_kv_val_w = None
         self._lora_epoch = -1
         self._lora_any = False
 
@@ -364,6 +367,9 @@ class PLELayer(Module):
         self._dec_key_buf = None
         self._dec_val_buf = None
         self._dec_history = None
+        self._dec_kv_w_ptr = None
+        self._dec_kv_key_w = None
+        self._dec_kv_val_w = None
         self._lora_epoch = -1
         self._lora_any = False
         self.branch_scales = None
@@ -698,7 +704,12 @@ class PLELayer(Module):
                 slots = [rs.slot for rs in rsg[:ids.shape[0]]]
             assert len(slots) == ids.shape[0]
             ctx = self.ple_embedding.context_len
-            prev_ids = torch.stack([id_state[s, :ctx] for s in slots])
+            if len(slots) > 1 and slots[-1] - slots[0] == len(slots) - 1 and all(
+                slots[i] == slots[0] + i for i in range(len(slots))
+            ):
+                prev_ids = id_state[slots[0] : slots[0] + len(slots), :ctx]
+            else:
+                prev_ids = torch.stack([id_state[s, :ctx] for s in slots])
             return torch.cat((prev_ids, ids), dim = 1), rsl, slots
         assert params.get("position", 0) == 0, \
             "PLELayer requires recurrent states for forwards past position 0"
@@ -826,7 +837,13 @@ class PLELayer(Module):
         # Small-seq decode/verify fast path (seq <= 16): avoids redundant _prepare_ids / _state_history allocations,
         # skips 5 separate conv_state GPU copies, and collapses all post-matmul ops + conv_state update
         # (including right-aligned history for speculative verify) + in-place streams update into one kernel.
-        if bsz == 1 and 1 <= seq <= 16 and not self.stateless and self._can_decode_fast(x):
+        # For conv-less layers (kv_proj, no conv_state), rows across the batch are independent, so bsz > 1
+        # flattens into (1, bsz * seq, ...) for a single batched ple_forward_streams_decode call.
+        if self._lora_epoch != lora_epoch.value:
+            self._lora_epoch = lora_epoch.value
+            self._lora_any = has_runtime_lora(self.key_proj, self.value_proj, self.kv_proj)
+        adapted = self._lora_any and params.get("use_lora", True)
+        if bsz == 1 and 1 <= seq <= 16 and not self.stateless and not adapted and self._can_decode_fast(x):
             raw_toks = [int(ids.item())] if seq == 1 else [int(v) for v in ids[0].tolist()]
             keep_flags = []
             for rt in raw_toks:
@@ -870,8 +887,15 @@ class PLELayer(Module):
                         val_buf = self._dec_val_buf[:seq]
                         if self.kv_proj is not None:
                             kv_w = self.kv_proj.inner.staged_weight()
-                            key_w = kv_w.narrow(1, 0, hc)
-                            value_w = kv_w.narrow(1, hc, D)
+                            kv_ptr = kv_w.data_ptr()
+                            if getattr(self, "_dec_kv_w_ptr", None) != kv_ptr:
+                                # ROCm hgemm assumes contiguous rhs (stride(0) == size_n), so cache
+                                # contiguous key/value slices once per loaded weight tensor.
+                                self._dec_kv_key_w = kv_w.narrow(1, 0, hc).contiguous()
+                                self._dec_kv_val_w = kv_w.narrow(1, hc, D).contiguous()
+                                self._dec_kv_w_ptr = kv_ptr
+                            key_w = self._dec_kv_key_w
+                            value_w = self._dec_kv_val_w
                             norm_conv_w = None
                             conv_w = None
                         else:
@@ -898,6 +922,71 @@ class PLELayer(Module):
                             self.tp_collect(params["backend"], x)
                         return x
 
+        # Batched conv-less decode fast path (bsz > 1, 1 <= seq <= 16, bsz * seq <= 64):
+        # ple_forward_streams_decode in ple.cu enforces size(0) == 1, and without conv_state
+        # every (b, t) position is independent, so flattening (bsz, seq) -> (1, bsz * seq) runs
+        # one batched GEMM + one fused in-place stream update with zero delta allocation.
+        if (
+            bsz > 1 and 1 <= seq <= 16 and bsz * seq <= 64
+            and not self.conv_kernel_size and self.kv_proj is not None
+            and not self.stateless and not adapted and self._can_decode_fast(x)
+            and not (self.mm_gate_off and self.mm_token_id is not None and int(ids.max()) >= FIRST_MM_EMBEDDING_INDEX)
+            and not (self.off_token_id is not None and bool((ids == self.off_token_id).any()))
+        ):
+            ids_prep = self._prepare_ids(ids)
+            history, rsl, slots = self._state_history(ids_prep, params)
+            emb = self.ple_embedding.forward(history, params)
+            if not emb.is_contiguous():
+                emb = emb.contiguous()
+            H, D = self.hc_mult, self.hidden_size
+            hc = H * D
+            s_tot = bsz * seq
+            if self._dec_key_buf is None or self._dec_key_buf.device != x.device or self._dec_key_buf.shape[0] < s_tot:
+                cap = max(s_tot, 16)
+                self._dec_key_buf = torch.empty((cap, hc), dtype = torch.half, device = x.device)
+                self._dec_val_buf = torch.empty((cap, D), dtype = torch.half, device = x.device)
+            kv_w = self.kv_proj.inner.staged_weight()
+            kv_ptr = kv_w.data_ptr()
+            if getattr(self, "_dec_kv_w_ptr", None) != kv_ptr:
+                self._dec_kv_key_w = kv_w.narrow(1, 0, hc).contiguous()
+                self._dec_kv_val_w = kv_w.narrow(1, hc, D).contiguous()
+                self._dec_kv_w_ptr = kv_ptr
+            ext.ple_forward_streams_decode(
+                x.view(1, s_tot, H, D),
+                emb.view(1, s_tot, -1),
+                self._dec_kv_key_w,
+                self._dec_kv_val_w,
+                self.norm_key.weight.data, self.norm_query.weight.data,
+                None, None, None,
+                self._dec_key_buf[:s_tot], self._dec_val_buf[:s_tot],
+                self.norm_key.rms_norm_eps, self.norm_key.constant_bias,
+                self.gate_scale, self.conv_dilation, 1.0, False,
+            )
+            if rsl is not None:
+                _, id_state = rsl.get_state_tensors()
+                ctx = self.ple_embedding.context_len
+                contig_slots = (
+                    len(slots) > 1 and slots[-1] - slots[0] == len(slots) - 1
+                    and all(slots[i] == slots[0] + i for i in range(len(slots)))
+                )
+                if contig_slots:
+                    s0, s1 = slots[0], slots[0] + len(slots)
+                    if save_history:
+                        wi = min(id_state.shape[-1], history.shape[-1])
+                        id_state[s0:s1, -wi:].copy_(history[:, -wi:])
+                    else:
+                        id_state[s0:s1, :ctx].copy_(history[:, -ctx:])
+                else:
+                    for i, s in enumerate(slots):
+                        if save_history:
+                            wi = min(id_state.shape[-1], history.shape[-1])
+                            id_state[s, -wi:].copy_(history[i, -wi:])
+                        else:
+                            id_state[s, :ctx].copy_(history[i, -ctx:])
+            if self.tp_owner is not None:
+                self.tp_collect(params["backend"], x)
+            return x
+
         if self.mm_gate_off and self.mm_token_id is not None and int(ids.max()) >= FIRST_MM_EMBEDDING_INDEX:
             # Rows inside an image span: hashed as the placeholder (context for the text after them) but
             # left untouched themselves
@@ -912,19 +1001,45 @@ class PLELayer(Module):
         history, rsl, slots = self._state_history(ids, params)
         if rsl is not None:
             conv_state, id_state = rsl.get_state_tensors()
-            cs = torch.stack([conv_state[s, :, :win] for s in slots]).to(x.device) if win else None
+            contig_slots = (
+                len(slots) > 1 and slots[-1] - slots[0] == len(slots) - 1
+                and all(slots[i] == slots[0] + i for i in range(len(slots)))
+            )
+            if win:
+                if contig_slots:
+                    cs = conv_state[slots[0] : slots[0] + len(slots), :, :win].contiguous().to(x.device)
+                elif len(slots) > 1 and conv_state.device == x.device:
+                    slots_t = torch.tensor(slots, dtype = torch.long, device = x.device)
+                    cs = conv_state.index_select(0, slots_t)[:, :, :win].contiguous()
+                else:
+                    cs = torch.stack([conv_state[s, :, :win] for s in slots]).to(x.device)
+            else:
+                cs = None
             delta, conv_stream = self.forward_streams(x, history, params, conv_state = cs)
-            for i, s in enumerate(slots):
+            if contig_slots:
+                s0, s1 = slots[0], slots[0] + len(slots)
                 if save_history:
                     if conv_stream is not None:
                         w = min(conv_state.shape[-1], conv_stream.shape[-1])
-                        conv_state[s, :, -w:].copy_(conv_stream[i, :, -w:])
+                        conv_state[s0:s1, :, -w:].copy_(conv_stream[:, :, -w:])
                     wi = min(id_state.shape[-1], history.shape[-1])
-                    id_state[s, -wi:].copy_(history[i, -wi:])
+                    id_state[s0:s1, -wi:].copy_(history[:, -wi:])
                 else:
                     if conv_stream is not None:
-                        conv_state[s, :, :win].copy_(conv_stream[i, :, -win:])
-                    id_state[s, :ctx].copy_(history[i, -ctx:])
+                        conv_state[s0:s1, :, :win].copy_(conv_stream[:, :, -win:])
+                    id_state[s0:s1, :ctx].copy_(history[:, -ctx:])
+            else:
+                for i, s in enumerate(slots):
+                    if save_history:
+                        if conv_stream is not None:
+                            w = min(conv_state.shape[-1], conv_stream.shape[-1])
+                            conv_state[s, :, -w:].copy_(conv_stream[i, :, -w:])
+                        wi = min(id_state.shape[-1], history.shape[-1])
+                        id_state[s, -wi:].copy_(history[i, -wi:])
+                    else:
+                        if conv_stream is not None:
+                            conv_state[s, :, :win].copy_(conv_stream[i, :, -win:])
+                        id_state[s, :ctx].copy_(history[i, -ctx:])
         else:
             delta, _ = self.forward_streams(x, history, params)
         keep = params.pop("ple_keep_rows", None)

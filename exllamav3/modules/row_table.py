@@ -141,7 +141,7 @@ class RowTable:
         if budget <= 0:
             return 0
         from ..util.memory import host_memory_available
-        reserve_mb = int(os.environ.get("EXL3_HOST_MEM_RESERVE_MB", 2048))
+        reserve_mb = int(os.environ.get("EXL3_HOST_MEM_RESERVE_MB", 4096))
         if reserve_mb > 0:
             avail = host_memory_available()
             if avail is not None:
