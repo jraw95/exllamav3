@@ -1317,6 +1317,21 @@ static half* gr_get_norm_buf(int device, size_t need_elems)
     return ptrs[device];
 }
 
+#if defined(USE_ROCM)
+static int* gr_get_fused_barrier(int device)
+{
+    static std::mutex mu;
+    static int* ptrs[GR_MAX_DEVICES] = {};
+    std::lock_guard<std::mutex> lk(mu);
+    if (!ptrs[device])
+    {
+        cuda_check(cudaMalloc(&ptrs[device], 2 * sizeof(int)));
+        cuda_check(cudaMemset(ptrs[device], 0, 2 * sizeof(int)));
+    }
+    return ptrs[device];
+}
+#endif
+
 template <int H, bool WEIGHTED, bool FOLD_APPLY, typename Y_T>
 __global__ __launch_bounds__(256)
 void gr_norm_decode_kernel
@@ -2423,6 +2438,20 @@ void gr_mix
         const bool hout = mixed.dtype() == at::kHalf;
 
 #if defined(USE_ROCM)
+        if (gr_decode_mma_min_r(streams.device().index()) <= 2 && R <= 16 &&
+            (D >= 64) && (D % 64 == 0) && (LR >= 16) && (LR % 16 == 0))
+        {
+            const int dev = streams.device().index();
+            half* norm_p = gr_get_norm_buf(dev, (size_t) R * 4 * D);
+            int* barrier_p = gr_get_fused_barrier(dev);
+            if (gr_mix_fused_rocm_try(
+                    dev, s_p, ws_p, fn_p, up_p, w_p, yp_p, pp_p, yp_half, fold_fast,
+                    dots_p, post_p, mix_p, hout, M, D, LR, R, (float) rms_eps,
+                    norm_p, barrier_p, stream))
+            {
+                return;
+            }
+        }
         if (rocm_wmma)
         {
             half* norm_p = gr_get_norm_buf(streams.device().index(), (size_t) R * 4 * D);
