@@ -1720,6 +1720,7 @@ struct MoeScratch
     int64_t gu_mk = 0, gu_mb = 0, act_mi = 0, d_mb = 0, out_mh = 0, parts_elems = 0, counts_slots = 0, task_cap = 0;
     int64_t gemv_parts_elems = 0, gemv_counts_slots = 0, sel_zeros_cap = 0, sh_scale_cap = 0;
     int64_t v_task_cap = 0, v_slot_cap = 0;
+    uint64_t epoch = 0;
 
     Planes ensure_gu(const at::TensorOptions& opt, int64_t rows, int64_t k)
     {
@@ -1730,6 +1731,7 @@ struct MoeScratch
             lo_gu = at::empty({mk}, opt.dtype(at::kByte));
             q8_gu = at::empty({mk}, opt.dtype(at::kChar));
             gu_mk = mk;
+            ++epoch;
         }
         if (gu_mb < mb)
         {
@@ -1737,6 +1739,7 @@ struct MoeScratch
             cb16_gu = at::empty({mb}, opt.dtype(at::kFloat));
             cb8_gu = at::empty({mb}, opt.dtype(at::kFloat));
             gu_mb = mb;
+            ++epoch;
         }
         return {hi_gu.data_ptr<int8_t>(), lo_gu.data_ptr<uint8_t>(), q8_gu.data_ptr<int8_t>(),
                 sx_gu.data_ptr<float>(),  cb16_gu.data_ptr<float>(), cb8_gu.data_ptr<float>()};
@@ -1753,6 +1756,7 @@ struct MoeScratch
             lo_d = at::empty({mi}, opt.dtype(at::kByte));
             q8_d = at::empty({mi}, opt.dtype(at::kChar));
             act_mi = mi;
+            ++epoch;
         }
         if (d_mb < mb)
         {
@@ -1760,6 +1764,7 @@ struct MoeScratch
             cb16_d = at::empty({mb}, opt.dtype(at::kFloat));
             cb8_d = at::empty({mb}, opt.dtype(at::kFloat));
             d_mb = mb;
+            ++epoch;
         }
         (void)gated;
         return {hi_d.data_ptr<int8_t>(), lo_d.data_ptr<uint8_t>(), q8_d.data_ptr<int8_t>(),
@@ -1773,6 +1778,7 @@ struct MoeScratch
         {
             out_slots = at::empty({mh}, opt.dtype(at::kFloat));
             out_mh = mh;
+            ++epoch;
         }
     }
 
@@ -1783,11 +1789,13 @@ struct MoeScratch
         {
             parts = at::empty({elems}, opt.dtype(at::kFloat));
             parts_elems = elems;
+            ++epoch;
         }
         if (counts_slots < out_blocks)
         {
             counts = at::zeros({out_blocks}, opt.dtype(at::kInt));
             counts_slots = out_blocks;
+            ++epoch;
         }
     }
 
@@ -1797,9 +1805,13 @@ struct MoeScratch
         {
             tasks = at::empty({max_tiles * (int64_t)sizeof(TileTask)}, opt.dtype(at::kByte));
             task_cap = max_tiles;
+            ++epoch;
         }
         if (!num_tiles.defined())
+        {
             num_tiles = at::empty({1}, opt.dtype(at::kInt));
+            ++epoch;
+        }
     }
 
     int64_t* ensure_sel_zeros(const at::TensorOptions& opt, int64_t n)
@@ -1808,6 +1820,7 @@ struct MoeScratch
         {
             sel_zeros = at::zeros({n}, opt.dtype(at::kLong));
             sel_zeros_cap = n;
+            ++epoch;
         }
         return sel_zeros.data_ptr<int64_t>();
     }
@@ -1818,6 +1831,7 @@ struct MoeScratch
         {
             sh_scale = at::empty({n}, opt.dtype(at::kFloat));
             sh_scale_cap = n;
+            ++epoch;
         }
         return sh_scale.data_ptr<float>();
     }
@@ -1828,15 +1842,20 @@ struct MoeScratch
         {
             v_tasks = at::empty({max_tasks * (int64_t)sizeof(VerifyTask)}, opt.dtype(at::kByte));
             v_task_cap = max_tasks;
+            ++epoch;
         }
         if (!num_tiles.defined())
+        {
             num_tiles = at::empty({1}, opt.dtype(at::kInt));
+            ++epoch;
+        }
         if (v_slot_cap < max_slots)
         {
             v_tok = at::empty({max_slots}, opt.dtype(at::kInt));
             v_w = at::empty({max_slots}, opt.dtype(at::kFloat));
             v_inv = at::empty({max_slots}, opt.dtype(at::kInt));
             v_slot_cap = max_slots;
+            ++epoch;
         }
     }
 
@@ -1847,11 +1866,13 @@ struct MoeScratch
         {
             gemv_parts = at::empty({elems}, opt.dtype(at::kFloat));
             gemv_parts_elems = elems;
+            ++epoch;
         }
         if (gemv_counts_slots < slots)
         {
             gemv_counts = at::zeros({slots}, opt.dtype(at::kInt));
             gemv_counts_slots = slots;
+            ++epoch;
         }
     }
 };
@@ -1913,6 +1934,61 @@ MoeScratch& moe_scratch(int dev_idx)
     return pool[dev_idx];
 }
 } // namespace
+
+uint64_t fitq2_moe_scratch_epoch(int device_index)
+{
+    int dev = device_index;
+    if (dev < 0)
+        C10_CUDA_CHECK(cudaGetDevice(&dev));
+    return moe_scratch(dev).epoch;
+}
+
+uint64_t fitq2_moe_scratch_reserve(int max_m, int num_experts, int top_k, int max_inter,
+                                   int max_k, int max_h, int max_gemv_slots, int device_index)
+{
+    if (max_m <= 0)
+    {
+        const char* env = std::getenv("EXL3_FITQ2_MOE_SCRATCH_MAX_M");
+        max_m = (env && env[0]) ? std::atoi(env) : 2048;
+    }
+    TORCH_CHECK(max_m >= 1 && max_m <= 8192, "fitq2_moe_scratch_reserve: max_m must be in [1, 8192]");
+    TORCH_CHECK(num_experts >= 1 && num_experts <= 4096, "fitq2_moe_scratch_reserve: invalid num_experts");
+    TORCH_CHECK(top_k >= 1 && top_k <= 32, "fitq2_moe_scratch_reserve: top_k must be in [1, 32]");
+    TORCH_CHECK(max_inter >= 128 && max_inter % 128 == 0,
+                "fitq2_moe_scratch_reserve: max_inter must be >= 128 and 128-aligned");
+
+    const int64_t eff_k = max_k > 0 ? (((int64_t)max_k + 127) / 128 * 128) : std::max<int64_t>(max_inter, 4096);
+    const int64_t eff_h = max_h > 0 ? (((int64_t)max_h + 127) / 128 * 128) : std::max<int64_t>(max_inter, 4096);
+
+    int dev = device_index;
+    if (dev < 0)
+        C10_CUDA_CHECK(cudaGetDevice(&dev));
+    TORCH_CHECK(dev >= 0 && dev < 16, "Unsupported GPU device index");
+    const c10::cuda::CUDAGuard guard((c10::DeviceIndex)dev);
+    auto opt = at::TensorOptions().device(at::Device(at::kCUDA, (c10::DeviceIndex)dev));
+    auto& sc = moe_scratch(dev);
+
+    const int64_t decode_m = std::min<int64_t>(max_m, 16);
+    const int64_t gu_rows = std::max<int64_t>(max_m, 2 * decode_m);
+    const int64_t slots_decode = decode_m * (top_k + 1);
+    const int64_t slots_prefill = (int64_t)max_m * top_k;
+    const int64_t max_slots = std::max(slots_decode, slots_prefill);
+
+    sc.ensure_gu(opt, gu_rows, eff_k);
+    sc.ensure_down(opt, max_slots, max_inter, true);
+    sc.ensure_out(opt, max_slots, eff_h);
+    sc.ensure_merge(opt, 512, 2);
+    const int64_t max_tiles = slots_prefill / 64 + std::min<int64_t>(slots_prefill, num_experts);
+    sc.ensure_tasks(opt, std::max<int64_t>(1, max_tiles));
+    sc.ensure_sel_zeros(opt, std::max<int64_t>(1, decode_m));
+    sc.ensure_sh_scale(opt, std::max<int64_t>(1, decode_m));
+    const int64_t v_tasks = std::min<int64_t>(decode_m * top_k, num_experts) + 1;
+    sc.ensure_verify(opt, std::max<int64_t>(1, v_tasks), std::max<int64_t>(1, slots_decode));
+    const int64_t gemv_m = std::min<int64_t>(max_m, 64);
+    const int64_t gemv_slots = max_gemv_slots > 0 ? max_gemv_slots : std::max<int64_t>(1024, (eff_h / 128) * 4 + 512);
+    sc.ensure_gemv(opt, gemv_slots, gemv_m);
+    return sc.epoch;
+}
 
 Tensor fitq2_build_expert_table(const Tensors& src, const Tensors& scales, const Tensors& signs,
                                 const std::vector<int>& codes, const std::vector<float>& units,

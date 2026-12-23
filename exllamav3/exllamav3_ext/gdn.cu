@@ -3731,3 +3731,675 @@ void gdp_extract_last_step_gr
         ((const bfloat16*) core_attn_out_exp.data_ptr(), (bfloat16*) core_attn_out.data_ptr(), row_elems, P);
     cuda_check(cudaPeekAtLastError());
 }
+
+void gdn_ba_gate_gemv
+(
+    const at::Tensor& x,
+    const at::Tensor& w_t,
+    const c10::optional<at::Tensor>& bias,
+    const at::Tensor& dt_bias,
+    const at::Tensor& a_log,
+    at::Tensor& beta,
+    at::Tensor& g,
+    const float beta_scale,
+    int num_householder,
+    bool has_lower_bound,
+    float lower_bound
+)
+{
+    gdn_ba_gate_gemv_gr(x, w_t, bias, dt_bias, a_log, beta, g, beta_scale, nullptr,
+                        num_householder, has_lower_bound, lower_bound);
+}
+
+// ---- Fused ROCm/CUDA GDN step: (1) ba GEMV + gate + causal conv1d, (2) delta rule + gated RMSNorm ----
+
+// Heterogeneous-grid fusion of gdn_ba_gate_gemv (blocks 0..ba_blocks-1) and token-major
+// causal_conv1d_update + SiLU (blocks ba_blocks..ba_blocks + conv_d_blocks*bsz - 1).
+// Both sub-kernels are completely data-independent, share 256 threads/block (BA_GEMV_WARPS*32 == CONV1D_NUM_THREADS),
+// and keep all arrays statically indexed to guarantee zero VGPR scratch spills on gfx1201.
+template <int TILE_R, typename TX, int K_MAX>
+__global__ __launch_bounds__(BA_GEMV_WARPS * 32)
+void gdn_ba_gate_conv1d_kernel
+(
+    const half* __restrict__ x,                 // [rows, k]
+    const half* __restrict__ w_t,               // [2*H, k]
+    const half* __restrict__ ba_bias,           // [2*H] or null
+    const bfloat16* __restrict__ dt_bias,       // [H]
+    const void* __restrict__ a_log,             // [H] float or bfloat16
+    const bool a_log_fp32,
+    bfloat16* __restrict__ out_beta,            // [rows, H]
+    float* __restrict__ out_g,                  // [rows, H]
+    const int rows,
+    const int k,
+    const int H,
+    const float beta_scale,
+    const int ba_blocks,
+    const TX* __restrict__ qkv,                 // [bsz, seqlen, dim] token-major
+    bfloat16* __restrict__ conv_state,          // [num_slots, dim, state_size]
+    const int* __restrict__ conv_slots,         // [bsz] or null
+    const bfloat16* __restrict__ conv_weight,   // [dim, K]
+    const bfloat16* __restrict__ conv_bias,     // [dim] or null
+    bfloat16* __restrict__ conv_out,            // [bsz, seqlen, dim]
+    const int dim,
+    const int seqlen,
+    const int state_size,
+    const int K,
+    const int conv_d_blocks,
+    const bool conv_history,
+    const bool conv_incremental
+)
+{
+    static_assert(BA_GEMV_WARPS * 32 == CONV1D_NUM_THREADS, "thread count mismatch");
+    __shared__ float partial[BA_GEMV_WARPS][TILE_R];
+
+    if ((int) blockIdx.x < ba_blocks)
+    {
+        const int num_cols = 2 * H;
+        const int tile = (int) blockIdx.x / num_cols;
+        const int col = (int) blockIdx.x - tile * num_cols;
+        const int r0 = tile * TILE_R;
+        const int r_cnt = (r0 + TILE_R <= rows) ? TILE_R : (rows - r0);
+
+        const int warp = threadIdx.x / 32;
+        const int lane = threadIdx.x % 32;
+        const int k8 = k / 8;
+        const uint4* w8 = (const uint4*) (w_t + (size_t) col * k);
+        const uint4* x8 = (const uint4*) (x + (size_t) r0 * k);
+
+        float acc[TILE_R];
+        #pragma unroll
+        for (int r = 0; r < TILE_R; ++r) acc[r] = 0.0f;
+
+        for (int j = threadIdx.x; j < k8; j += BA_GEMV_WARPS * 32)
+        {
+            const uint4 w = w8[j];
+            #pragma unroll
+            for (int r = 0; r < TILE_R; ++r)
+                if (r < r_cnt) acc[r] = ba_dot8(x8[(size_t) r * k8 + j], w, acc[r]);
+        }
+
+        #pragma unroll
+        for (int r = 0; r < TILE_R; ++r)
+        {
+            if (r < r_cnt)
+            {
+                float v = acc[r];
+                for (int offset = 16; offset > 0; offset >>= 1)
+                    v += __shfl_down_sync(0xffffffff, v, offset);
+                if (lane == 0) partial[warp][r] = v;
+            }
+        }
+        __syncthreads();
+
+        if (threadIdx.x < r_cnt)
+        {
+            const int r = threadIdx.x;
+            float v = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < BA_GEMV_WARPS; ++i) v += partial[i][r];
+            if (ba_bias) v += __half2float(ba_bias[col]);
+            const size_t out_row = (size_t) (r0 + r) * H;
+            if (col < H)
+            {
+                out_beta[out_row + col] = trunc_bf16(_sigmoid_fast_exp(v) * beta_scale);
+            }
+            else
+            {
+                const int h = col - H;
+                const float dtb = as_float(dt_bias[h]);
+                const float al = a_log_fp32 ? ((const float*) a_log)[h] : as_float(((const bfloat16*) a_log)[h]);
+                out_g[out_row + h] = -softplus(v + dtb) * __expf(al);
+            }
+        }
+        return;
+    }
+
+    const int cb = (int) blockIdx.x - ba_blocks;
+    const int b = cb / conv_d_blocks;
+    const int db = cb - b * conv_d_blocks;
+    const int d = db * CONV1D_NUM_THREADS + threadIdx.x;
+    if (d >= dim) return;
+
+    const int slot = conv_slots ? conv_slots[b] : b;
+    bfloat16* state_d = conv_state + ((size_t) slot * dim + d) * state_size;
+
+    auto x_in = [&] (int s) -> float
+    {
+        return conv1d_get(qkv[((size_t) b * seqlen + s) * dim + d]);
+    };
+
+    float w[K_MAX];
+    #pragma unroll
+    for (int j = 0; j < K_MAX; ++j)
+        if (j < K) w[j] = conv1d_get(conv_weight[(size_t) d * K + j]);
+
+    float bias_d = conv_bias ? conv1d_get(conv_bias[d]) : 0.0f;
+
+    float old_state[K_MAX];
+    float win[K_MAX];
+    const int win_off = conv_incremental ? (state_size - K) : 0;
+    #pragma unroll
+    for (int j = 0; j < K_MAX; ++j)
+        if (j < K) old_state[j] = conv1d_get(state_d[win_off + j]);
+    #pragma unroll
+    for (int j = 0; j < K_MAX - 1; ++j)
+        if (j < K - 1) win[j] = old_state[j + 1];
+
+    const int last = K > 0 ? K - 1 : 0;
+    for (int s = 0; s < seqlen; ++s)
+    {
+        win[last] = x_in(s);
+
+        float acc = bias_d;
+        #pragma unroll
+        for (int j = 0; j < K_MAX; ++j)
+            if (j < K) acc = fmaf(w[j], win[j], acc);
+
+        acc *= _sigmoid_fast_exp(acc);
+        conv1d_put(conv_out[((size_t) b * seqlen + s) * dim + d], acc);
+
+        #pragma unroll
+        for (int j = 0; j < K_MAX - 1; ++j)
+            if (j < K - 1) win[j] = win[j + 1];
+    }
+
+    if (!conv_history)
+    {
+        #pragma unroll
+        for (int j = 0; j < K_MAX; ++j)
+        {
+            if (j < K)
+            {
+                int src_t = seqlen + j;
+                float v = (src_t < K) ? old_state[src_t] : x_in(src_t - K);
+                conv1d_put(state_d[j], v);
+            }
+        }
+    }
+    else if (conv_incremental)
+    {
+        int n = seqlen < state_size ? seqlen : state_size;
+        for (int j = 0; j < state_size - n; ++j)
+            state_d[j] = state_d[j + n];
+        for (int j = 0; j < n; ++j)
+            conv1d_put(state_d[state_size - n + j], x_in(seqlen - n + j));
+    }
+    else
+    {
+        int total = K + seqlen;
+        int write_size = state_size < total ? state_size : total;
+        int dst_start = state_size - write_size;
+        int src_start = total - write_size;
+        for (int j = 0; j < write_size; ++j)
+        {
+            int src_t = src_start + j;
+            float v = (src_t < K) ? old_state[src_t] : x_in(src_t - K);
+            conv1d_put(state_d[dst_start + j], v);
+        }
+    }
+}
+
+// Fused recurrent gated delta rule + GatedRMSNorm (silu gate, groups=1, gate_first=false)
+// for k_head_dim == v_head_dim == 128. Block is (128, 4) = 512 threads (16 Wave32s = 1 WGP on gfx1201):
+// all 128 v-channels of a head live in the same block, so the RMSNorm reduction and SiLU gate run
+// directly on registers in the epilogue with zero core_attn_out global round-trip.
+template <int MODE, typename TS>
+__global__ __launch_bounds__(128 * SUBK)
+void cuda_recurrent_gated_delta_rule_norm_kernel_128
+(
+    const bfloat16* __restrict__ mixed_qkv,     // [bsz, seqlen, 2*Nk*128 + Nv*128]
+    const float* __restrict__ g,                // [bsz, seqlen, Nv]
+    const bfloat16* __restrict__ beta,          // [bsz, seqlen, Nv]
+    void* __restrict__ recurrent_state,         // [num_rows, history_stride, Nv, 128, 128], TS elements
+    const void* __restrict__ z,                 // [bsz, seqlen, Nv, 128], float or bfloat16
+    const void* __restrict__ norm_w,            // [128], float or bfloat16
+    void* __restrict__ out_norm,                // [bsz, seqlen, Nv, 128], half or float
+    const int bsz,
+    const int seqlen,
+    const int num_k_heads,
+    const int num_v_heads,
+    const float scale,
+    const float norm_eps,
+    const float norm_bias,
+    const bool z_fp32,
+    const bool norm_w_fp32,
+    const bool out_fp32,
+    const bool gate_sigmoid,
+    const int* __restrict__ slots,              // [bsz] or nullptr
+    const int history_stride,
+    const int* __restrict__ slots_in            // [bsz], SCAN_SPEC only
+)
+{
+    constexpr int HEAD_DIM = 128;
+    constexpr int BTS = HEAD_DIM / SUBK;
+    constexpr size_t HEAD_STATE_SIZE = HEAD_DIM * HEAD_DIM;
+
+    const int bi = blockIdx.x;
+    const int head = blockIdx.y;
+    const int group = num_v_heads / num_k_heads;
+    const int k_head = head / group;
+    const int t = threadIdx.x;                  // 0..127
+    const int bt = threadIdx.y;                 // 0..3
+    const int lane = t & 31;
+    const int warp = t >> 5;                    // 0..3
+
+    const size_t qkv_row = (size_t) (2 * num_k_heads + num_v_heads) * HEAD_DIM;
+    const size_t g_row = (size_t) num_v_heads;
+    const size_t beta_row = (size_t) num_v_heads;
+    const size_t out_row = (size_t) num_v_heads * HEAD_DIM;
+    const size_t slot_size = (size_t) history_stride * (size_t) num_v_heads * HEAD_STATE_SIZE;
+
+    const int state_slot = slots ? slots[bi] : bi;
+    TS* final_state = (TS*) recurrent_state + (size_t) state_slot * slot_size;
+    const TS* read_state = (MODE == SCAN_SPEC)
+        ? ((const TS*) recurrent_state + (size_t) slots_in[bi] * slot_size)
+        : final_state;
+
+    const bfloat16* p_qkv = mixed_qkv + (size_t) bi * seqlen * qkv_row;
+    const float* p_g = g + (size_t) bi * seqlen * g_row;
+    const bfloat16* p_beta = beta + (size_t) bi * seqlen * beta_row;
+    const size_t z_off_base = (size_t) bi * seqlen * out_row + (size_t) head * HEAD_DIM;
+
+    __shared__ float sh_red[2][4];
+    __shared__ float sh_yred[4];
+    __shared__ float sh_k[HEAD_DIM];
+    __shared__ float sh_q[HEAD_DIM];
+    __shared__ float sh_dot1[SUBK][HEAD_DIM];
+    __shared__ float sh_dot2[SUBK][HEAD_DIM];
+
+    float w_norm = 0.0f;
+    if (bt == 0)
+    {
+        w_norm = (norm_w_fp32 ? ((const float*) norm_w)[t] : __bfloat162float(((const bfloat16*) norm_w)[t])) + norm_bias;
+    }
+
+    float st[BTS];
+    const size_t st_offset = (size_t) head * HEAD_STATE_SIZE + (size_t) bt * BTS * HEAD_DIM + t;
+    const TS* rs_in = read_state + st_offset;
+    #pragma unroll
+    for (int e = 0; e < BTS; ++e) st[e] = state_ld(rs_in + e * HEAD_DIM);
+
+    for (int s = 0; s < seqlen; ++s)
+    {
+        const bfloat16* gl_q = p_qkv + (size_t) k_head * HEAD_DIM;
+        const bfloat16* gl_k = p_qkv + (size_t) (num_k_heads + k_head) * HEAD_DIM;
+        const bfloat16* gl_v = p_qkv + (size_t) (2 * num_k_heads + head) * HEAD_DIM;
+
+        // Only bt == 0 (128 threads = 4 warps) loads & L2-normalizes Q and K, avoiding 4x redundant reads/LDS races.
+        float q_reg = 0.0f, k_reg = 0.0f;
+        if (bt == 0)
+        {
+            q_reg = __bfloat162float(gl_q[t]);
+            k_reg = __bfloat162float(gl_k[t]);
+            float sumq = q_reg * q_reg;
+            float sumk = k_reg * k_reg;
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1)
+            {
+                sumq += __shfl_xor_sync(0xffffffff, sumq, offset);
+                sumk += __shfl_xor_sync(0xffffffff, sumk, offset);
+            }
+            if (lane == 0)
+            {
+                sh_red[0][warp] = sumq;
+                sh_red[1][warp] = sumk;
+            }
+        }
+        __syncthreads();
+
+        if (bt == 0)
+        {
+            float sumq = (sh_red[0][0] + sh_red[0][2]) + (sh_red[0][1] + sh_red[0][3]);
+            float sumk = (sh_red[1][0] + sh_red[1][2]) + (sh_red[1][1] + sh_red[1][3]);
+            sh_q[t] = q_reg * rsqrtf(sumq + 1e-6f);
+            sh_k[t] = k_reg * rsqrtf(sumk + 1e-6f);
+        }
+        __syncthreads();
+
+        {
+            float sum = 0.0f;
+            const float* sh_k_rd = sh_k + bt * BTS;
+            #pragma unroll
+            for (int e = 0; e < BTS; ++e)
+                sum = fmaf(sh_k_rd[e], st[e], sum);
+            sh_dot1[bt][t] = sum;
+        }
+        __syncthreads();
+
+        {
+            const float g_h = __expf(p_g[head]);
+            const float beta_h = __bfloat162float(p_beta[head]);
+            float dot1 = (sh_dot1[0][t] + sh_dot1[1][t]) + (sh_dot1[2][t] + sh_dot1[3][t]);
+            float v = __bfloat162float(gl_v[t]) - dot1 * g_h;
+            float v_beta = v * beta_h;
+            float v_out = 0.0f;
+            const float* sh_k_rd = sh_k + bt * BTS;
+            const float* sh_q_rd = sh_q + bt * BTS;
+            #pragma unroll
+            for (int e = 0; e < BTS; ++e)
+            {
+                float state = fmaf(st[e], g_h, sh_k_rd[e] * v_beta);
+                st[e] = state;
+                v_out = fmaf(sh_q_rd[e], state, v_out);
+            }
+            sh_dot2[bt][t] = v_out;
+        }
+        __syncthreads();
+
+        // Fused GatedRMSNorm epilogue (silu gate, groups=1, gate_first=false).
+        // Uses sh_yred[4] (disjoint from sh_red), so no trailing barrier is needed before next token's sh_red write.
+        float y_val = 0.0f;
+        if (bt == 0)
+        {
+            float v_out = (sh_dot2[0][t] + sh_dot2[1][t]) + (sh_dot2[2][t] + sh_dot2[3][t]);
+            // Match unfused bf16 core_attn_out rounding for exact parity with gated_rms_norm
+            y_val = __bfloat162float(__float2bfloat16_rz(v_out * scale));
+            float sumy = y_val * y_val;
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1)
+                sumy += __shfl_xor_sync(0xffffffff, sumy, offset);
+            if (lane == 0)
+                sh_yred[warp] = sumy;
+        }
+        __syncthreads();
+
+        if (bt == 0)
+        {
+            float tot = (sh_yred[0] + sh_yred[2]) + (sh_yred[1] + sh_yred[3]);
+            float rmf = rsqrtf(tot * (1.0f / (float) HEAD_DIM) + norm_eps);
+            const size_t tok_off = z_off_base + (size_t) s * out_row + t;
+            float zv = z_fp32 ? ((const float*) z)[tok_off] : __bfloat162float(((const bfloat16*) z)[tok_off]);
+            float sig_z = _sigmoid_fast_exp(zv);
+            float gate_z = gate_sigmoid ? sig_z : (zv * sig_z);
+            float res = (y_val * w_norm * rmf) * gate_z;
+            if (out_fp32) ((float*) out_norm)[tok_off] = res;
+            else          ((half*) out_norm)[tok_off] = __float2half_rn(res);
+        }
+
+        p_qkv += qkv_row;
+        p_g += g_row;
+        p_beta += beta_row;
+    }
+
+    if (seqlen > 0)
+    {
+        TS* rs_out = final_state + st_offset;
+        #pragma unroll
+        for (int e = 0; e < BTS; ++e) state_st(rs_out + e * HEAD_DIM, st[e]);
+    }
+}
+
+void cuda_recurrent_gated_delta_rule_norm
+(
+    const at::Tensor& mixed_qkv,
+    const at::Tensor& g,
+    const at::Tensor& beta,
+    at::Tensor& recurrent_state,
+    const at::Tensor& z,
+    const at::Tensor& norm_w,
+    at::Tensor& out_norm,
+    int num_k_heads,
+    int num_v_heads,
+    float norm_eps,
+    float norm_bias,
+    const c10::optional<at::Tensor>& slots,
+    bool history,
+    const c10::optional<at::Tensor>& slots_in,
+    bool gate_sigmoid
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(mixed_qkv.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK(!history || (slots.has_value() && slots_in.has_value()),
+                "cuda_recurrent_gated_delta_rule_norm: a speculative pass needs slots and slots_in");
+    TORCH_CHECK(mixed_qkv.dim() == 3, "cuda_recurrent_gated_delta_rule_norm: mixed_qkv must be 3D");
+    const int bsz = (int) mixed_qkv.size(0);
+    const int seqlen = (int) mixed_qkv.size(1);
+    const int qkv_dim = (int) mixed_qkv.size(2);
+    const int HEAD_DIM = 128;
+
+    TORCH_CHECK(num_k_heads > 0 && num_v_heads > 0 && num_v_heads % num_k_heads == 0,
+                "cuda_recurrent_gated_delta_rule_norm: invalid head counts");
+    TORCH_CHECK(qkv_dim == (2 * num_k_heads + num_v_heads) * HEAD_DIM,
+                "cuda_recurrent_gated_delta_rule_norm: mixed_qkv width mismatch for 128x128 heads");
+    TORCH_CHECK(g.dim() == 3 && g.size(0) == bsz && g.size(1) == seqlen && g.size(2) == num_v_heads,
+                "cuda_recurrent_gated_delta_rule_norm: g must be [bsz, seqlen, num_v_heads]");
+    TORCH_CHECK(beta.dim() == 3 && beta.size(0) == bsz && beta.size(1) == seqlen && beta.size(2) == num_v_heads,
+                "cuda_recurrent_gated_delta_rule_norm: beta must be [bsz, seqlen, num_v_heads]");
+    TORCH_CHECK(recurrent_state.dim() == 5 &&
+                recurrent_state.size(0) >= (slots.has_value() ? 1 : bsz) &&
+                recurrent_state.size(1) >= 1 &&
+                recurrent_state.size(2) == num_v_heads &&
+                recurrent_state.size(3) == HEAD_DIM &&
+                recurrent_state.size(4) == HEAD_DIM,
+                "cuda_recurrent_gated_delta_rule_norm: recurrent_state shape mismatch");
+    const int64_t expected_out = (int64_t) bsz * seqlen * num_v_heads * HEAD_DIM;
+    TORCH_CHECK(z.numel() == expected_out && out_norm.numel() == expected_out,
+                "cuda_recurrent_gated_delta_rule_norm: z and out_norm numel mismatch");
+    TORCH_CHECK(norm_w.dim() == 1 && norm_w.size(0) == HEAD_DIM,
+                "cuda_recurrent_gated_delta_rule_norm: norm_w must be [128]");
+
+    TORCH_CHECK_DTYPE(mixed_qkv, kBFloat16);
+    TORCH_CHECK_DTYPE(g, kFloat);
+    TORCH_CHECK_DTYPE(beta, kBFloat16);
+    TORCH_CHECK(recurrent_state.scalar_type() == at::kFloat || recurrent_state.scalar_type() == at::kHalf,
+                "cuda_recurrent_gated_delta_rule_norm: recurrent_state must be fp16 or fp32");
+    TORCH_CHECK(z.scalar_type() == at::kFloat || z.scalar_type() == at::kBFloat16,
+                "cuda_recurrent_gated_delta_rule_norm: z must be fp32 or bf16");
+    TORCH_CHECK(norm_w.scalar_type() == at::kFloat || norm_w.scalar_type() == at::kBFloat16,
+                "cuda_recurrent_gated_delta_rule_norm: norm_w must be fp32 or bf16");
+    TORCH_CHECK(out_norm.scalar_type() == at::kHalf || out_norm.scalar_type() == at::kFloat,
+                "cuda_recurrent_gated_delta_rule_norm: out_norm must be fp16 or fp32");
+    TORCH_CHECK_DTYPE_OPT(slots, kInt);
+    TORCH_CHECK_DTYPE_OPT(slots_in, kInt);
+    TORCH_CHECK(mixed_qkv.is_contiguous() && g.is_contiguous() && beta.is_contiguous() &&
+                recurrent_state.is_contiguous() && z.is_contiguous() && norm_w.is_contiguous() &&
+                out_norm.is_contiguous(),
+                "cuda_recurrent_gated_delta_rule_norm: tensors must be contiguous");
+
+    const int* slots_ptr = (const int*) OPTPTR(slots);
+    if (slots_ptr)
+    {
+        TORCH_CHECK(slots.value().dim() == 1 && slots.value().size(0) == bsz &&
+                    slots.value().device() == mixed_qkv.device() && slots.value().is_contiguous(),
+                    "cuda_recurrent_gated_delta_rule_norm: slots must be contiguous [bsz] on same device");
+    }
+    const int* slots_in_ptr = history ? (const int*) OPTPTR(slots_in) : nullptr;
+    if (slots_in_ptr)
+    {
+        TORCH_CHECK(slots_in.value().dim() == 1 && slots_in.value().size(0) == bsz &&
+                    slots_in.value().device() == mixed_qkv.device() && slots_in.value().is_contiguous(),
+                    "cuda_recurrent_gated_delta_rule_norm: slots_in must be contiguous [bsz] on same device");
+    }
+
+    if (bsz == 0 || seqlen == 0) return;
+
+    const bool state_half = recurrent_state.scalar_type() == at::kHalf;
+    const bool z_fp32 = z.scalar_type() == at::kFloat;
+    const bool norm_w_fp32 = norm_w.scalar_type() == at::kFloat;
+    const bool out_fp32 = out_norm.scalar_type() == at::kFloat;
+    const int history_stride = (int) recurrent_state.size(1);
+    const float scale = 1.0f / sqrtf((float) HEAD_DIM);
+
+    dim3 blocks(bsz, num_v_heads, 1);
+    dim3 threads(HEAD_DIM, SUBK);
+
+    #define LAUNCH_NORM_SCAN(MODE, TS)                                                              \
+        cuda_recurrent_gated_delta_rule_norm_kernel_128<MODE, TS><<<blocks, threads, 0, stream>>>(  \
+            (const bfloat16*) mixed_qkv.data_ptr(),                                                 \
+            (const float*) g.data_ptr(),                                                            \
+            (const bfloat16*) beta.data_ptr(),                                                      \
+            (void*) recurrent_state.data_ptr(),                                                     \
+            (const void*) z.data_ptr(),                                                             \
+            (const void*) norm_w.data_ptr(),                                                        \
+            (void*) out_norm.data_ptr(),                                                            \
+            bsz, seqlen, num_k_heads, num_v_heads,                                                  \
+            scale, norm_eps, norm_bias,                                                             \
+            z_fp32, norm_w_fp32, out_fp32, gate_sigmoid,                                            \
+            slots_ptr, history_stride, slots_in_ptr)
+
+    if (!history)
+    {
+        if (state_half) LAUNCH_NORM_SCAN(SCAN_INPLACE, __half);
+        else            LAUNCH_NORM_SCAN(SCAN_INPLACE, float);
+    }
+    else
+    {
+        if (state_half) LAUNCH_NORM_SCAN(SCAN_SPEC, __half);
+        else            LAUNCH_NORM_SCAN(SCAN_SPEC, float);
+    }
+    #undef LAUNCH_NORM_SCAN
+    cuda_check(cudaPeekAtLastError());
+}
+
+void gdn_rocm_fused_step
+(
+    const at::Tensor& x,
+    const at::Tensor& ba_wt,
+    const c10::optional<at::Tensor>& ba_bias,
+    const at::Tensor& dt_bias,
+    const at::Tensor& a_log,
+    const at::Tensor& qkv,
+    at::Tensor& conv_state,
+    const c10::optional<at::Tensor>& conv_slots,
+    const at::Tensor& conv_weight,
+    const c10::optional<at::Tensor>& conv_bias,
+    at::Tensor& conv_out,
+    at::Tensor& beta,
+    at::Tensor& g,
+    at::Tensor& recurrent_state,
+    const at::Tensor& z,
+    const at::Tensor& norm_w,
+    at::Tensor& out_norm,
+    int num_k_heads,
+    int num_v_heads,
+    float beta_scale,
+    float norm_eps,
+    float norm_bias,
+    const c10::optional<at::Tensor>& slots_scan,
+    bool conv_history,
+    bool conv_incremental,
+    bool scan_history,
+    const c10::optional<at::Tensor>& slots_scan_in,
+    bool gate_sigmoid
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(qkv.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK(!conv_incremental || conv_history, "gdn_rocm_fused_step: incremental conv requires conv_history");
+    TORCH_CHECK(qkv.dim() == 3, "gdn_rocm_fused_step: qkv must be [bsz, seqlen, dim]");
+    const int bsz = (int) qkv.size(0);
+    const int seqlen = (int) qkv.size(1);
+    const int dim = (int) qkv.size(2);
+    const int rows = bsz * seqlen;
+    const int H = num_v_heads;
+
+    TORCH_CHECK_DTYPE(x, kHalf);
+    TORCH_CHECK_DTYPE(ba_wt, kHalf);
+    TORCH_CHECK_DTYPE_OPT(ba_bias, kHalf);
+    TORCH_CHECK_DTYPE(dt_bias, kBFloat16);
+    TORCH_CHECK(a_log.scalar_type() == at::kFloat || a_log.scalar_type() == at::kBFloat16,
+                "gdn_rocm_fused_step: a_log must be fp32 or bf16");
+    TORCH_CHECK(qkv.scalar_type() == at::kHalf || qkv.scalar_type() == at::kFloat,
+                "gdn_rocm_fused_step: qkv must be fp16 or fp32");
+    TORCH_CHECK_DTYPE(conv_state, kBFloat16);
+    TORCH_CHECK_DTYPE(conv_weight, kBFloat16);
+    TORCH_CHECK_DTYPE_OPT(conv_bias, kBFloat16);
+    TORCH_CHECK_DTYPE(conv_out, kBFloat16);
+    TORCH_CHECK_DTYPE(beta, kBFloat16);
+    TORCH_CHECK_DTYPE(g, kFloat);
+    TORCH_CHECK_DTYPE_OPT(conv_slots, kInt);
+
+    const int k = (int) x.size(-1);
+    TORCH_CHECK(x.numel() == (int64_t) rows * k && ba_wt.dim() == 2 && ba_wt.size(0) == 2 * H && ba_wt.size(1) == k,
+                "gdn_rocm_fused_step: x / ba_wt shape mismatch");
+    TORCH_CHECK(!ba_bias.has_value() || (ba_bias.value().numel() == 2 * H && ba_bias.value().is_contiguous()),
+                "gdn_rocm_fused_step: ba_bias must be contiguous [2*H]");
+    TORCH_CHECK(dt_bias.numel() == H && a_log.numel() == H, "gdn_rocm_fused_step: dt_bias/a_log must be [H]");
+    TORCH_CHECK(conv_state.dim() == 3 && conv_state.size(1) == dim, "gdn_rocm_fused_step: conv_state shape mismatch");
+    const int state_size = (int) conv_state.size(2);
+    TORCH_CHECK(conv_weight.dim() == 2 && conv_weight.size(0) == dim, "gdn_rocm_fused_step: conv_weight shape mismatch");
+    const int K = (int) conv_weight.size(1);
+    TORCH_CHECK(K <= CONV1D_MAX_K && state_size >= K, "gdn_rocm_fused_step: invalid conv kernel/state size");
+    TORCH_CHECK(!conv_bias.has_value() || (conv_bias.value().dim() == 1 && conv_bias.value().size(0) == dim && conv_bias.value().is_contiguous()),
+                "gdn_rocm_fused_step: conv_bias must be contiguous [dim]");
+    TORCH_CHECK(conv_out.dim() == 3 && conv_out.size(0) == bsz && conv_out.size(1) == seqlen && conv_out.size(2) == dim,
+                "gdn_rocm_fused_step: conv_out shape mismatch");
+    TORCH_CHECK(beta.numel() == (int64_t) rows * H && g.numel() == (int64_t) rows * H,
+                "gdn_rocm_fused_step: beta/g shape mismatch");
+    TORCH_CHECK(x.is_contiguous() && ba_wt.is_contiguous() && dt_bias.is_contiguous() && a_log.is_contiguous() &&
+                qkv.is_contiguous() && conv_state.is_contiguous() && conv_weight.is_contiguous() &&
+                conv_out.is_contiguous() && beta.is_contiguous() && g.is_contiguous(),
+                "gdn_rocm_fused_step: tensors must be contiguous");
+
+    const int* conv_slots_ptr = (const int*) OPTPTR(conv_slots);
+    if (conv_slots_ptr)
+    {
+        TORCH_CHECK(conv_slots.value().dim() == 1 && conv_slots.value().size(0) == bsz &&
+                    conv_slots.value().is_contiguous() && conv_slots.value().device() == qkv.device(),
+                    "gdn_rocm_fused_step: conv_slots must be contiguous [bsz] on same device");
+    }
+    else
+    {
+        TORCH_CHECK(conv_state.size(0) >= bsz, "gdn_rocm_fused_step: conv_state too small without conv_slots");
+    }
+
+    if (bsz == 0 || seqlen == 0) return;
+
+    const half* x_ptr = (const half*) x.data_ptr();
+    const half* wt_ptr = (const half*) ba_wt.data_ptr();
+    const bool vec16 = (k % 8 == 0) && ((((uintptr_t) x_ptr | (uintptr_t) wt_ptr) & 15) == 0);
+
+    // Launch 1: fused ba_gate_gemv + causal_conv1d_update (falls back to 2 launches only if k%8 != 0).
+    if (vec16)
+    {
+        const bool a_log_fp32 = a_log.scalar_type() == at::kFloat;
+        const bool qkv_f32 = qkv.scalar_type() == at::kFloat;
+        const int conv_d_blocks = CEIL_DIVIDE(dim, CONV1D_NUM_THREADS);
+        const int conv_blocks = conv_d_blocks * bsz;
+
+        #define LAUNCH_BA_CONV(TILE_R, TX, K_MAX)                                                           \
+        {                                                                                                   \
+            const int ba_blocks = CEIL_DIVIDE(rows, TILE_R) * (2 * H);                                      \
+            gdn_ba_gate_conv1d_kernel<TILE_R, TX, K_MAX><<<ba_blocks + conv_blocks, CONV1D_NUM_THREADS, 0, stream>>>( \
+                x_ptr, wt_ptr, (const half*) OPTPTR(ba_bias),                                               \
+                (const bfloat16*) dt_bias.data_ptr(), (const void*) a_log.data_ptr(), a_log_fp32,           \
+                (bfloat16*) beta.data_ptr(), (float*) g.data_ptr(),                                         \
+                rows, k, H, beta_scale, ba_blocks,                                                          \
+                (const TX*) qkv.data_ptr(), (bfloat16*) conv_state.data_ptr(), conv_slots_ptr,              \
+                (const bfloat16*) conv_weight.data_ptr(), (const bfloat16*) OPTPTR(conv_bias),              \
+                (bfloat16*) conv_out.data_ptr(),                                                            \
+                dim, seqlen, state_size, K, conv_d_blocks, conv_history, conv_incremental);                 \
+        }
+        #define DISPATCH_BA_CONV_K(TILE_R, TX)                                                              \
+            if (K <= 4) { LAUNCH_BA_CONV(TILE_R, TX, 4) }                                                   \
+            else        { LAUNCH_BA_CONV(TILE_R, TX, CONV1D_MAX_K) }
+        #define DISPATCH_BA_CONV_TX(TILE_R)                                                                 \
+            if (qkv_f32) { DISPATCH_BA_CONV_K(TILE_R, float) }                                              \
+            else         { DISPATCH_BA_CONV_K(TILE_R, half) }
+
+        if (rows == 1)      { DISPATCH_BA_CONV_TX(1) }
+        else if (rows <= 4) { DISPATCH_BA_CONV_TX(4) }
+        else if (rows <= 8) { DISPATCH_BA_CONV_TX(8) }
+        else                { DISPATCH_BA_CONV_TX(16) }
+
+        #undef DISPATCH_BA_CONV_TX
+        #undef DISPATCH_BA_CONV_K
+        #undef LAUNCH_BA_CONV
+        cuda_check(cudaPeekAtLastError());
+    }
+    else
+    {
+        gdn_ba_gate_gemv_gr(x, ba_wt, ba_bias, dt_bias, a_log, beta, g, beta_scale, nullptr, 1, false, 0.0f);
+        cuda_causal_conv1d_update_gr(qkv, conv_state, conv_slots, conv_weight, conv_bias, conv_out,
+                                     true, conv_history, nullptr, conv_incremental, c10::nullopt, true, 0);
+    }
+
+    // Launch 2: fused recurrent gated delta rule + GatedRMSNorm (128x128 heads).
+    cuda_recurrent_gated_delta_rule_norm(
+        conv_out, g, beta, recurrent_state, z, norm_w, out_norm,
+        num_k_heads, num_v_heads, norm_eps, norm_bias,
+        slots_scan, scan_history, slots_scan_in, gate_sigmoid);
+}

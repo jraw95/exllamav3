@@ -1773,14 +1773,116 @@ class GatedDeltaNet(Module):
                 qkv = self.qkv_proj.forward(x, params, out_dtype = _proj_dtype)
                 z = self.z_proj.forward(x, params)   # fp32: the gated norm takes a bf16 or fp32 gate
             z = z.view(bsz, seqlen, self.num_v_heads, self.v_head_dim)
-            if (
-                bsz * seqlen <= 32 and
+            dt_bias_eff = self.dt_bias_bc if self.dt_bias_bc is not None else self.dt_bias
+            norm_out_dtype = self.norm.out_dtype or torch.half
+            can_ba_fast = (
                 "capture" not in params and "capture_sens" not in params and
                 not (params.get("use_lora", True) and has_runtime_lora(self.b_proj, self.a_proj)) and
                 self.b_proj.quant_type == "fp16" and self.a_proj.quant_type == "fp16" and
                 self.b_proj.inner is not None and self.a_proj.inner is not None and
                 self.b_proj.inner.weight.dtype == torch.half and self.a_proj.inner.weight.dtype == torch.half
+            )
+            if (
+                can_ba_fast and
+                os.environ.get("EXL3_GDN_ROCM_FUSED") != "0" and
+                hasattr(ext, "gdn_rocm_fused_step") and
+                self.num_householder == 1 and
+                self.k_head_dim == 128 and self.v_head_dim == 128 and
+                seqlen < self.num_v_heads and seqlen <= 32 and
+                self.conv_kernel_size <= 16 and
+                qkv.is_cuda and qkv.is_contiguous() and qkv.dtype in (torch.half, torch.float) and
+                z.is_contiguous() and z.dtype in (torch.float, torch.bfloat16) and
+                self.conv1d_weight_flat.dtype == torch.bfloat16 and
+                (self.conv1d_bias is None or self.conv1d_bias.dtype == torch.bfloat16) and
+                (conv_state is None or conv_state.dtype == torch.bfloat16) and
+                (recurrent_state is None or recurrent_state.dtype in (torch.half, torch.float)) and
+                dt_bias_eff is not None and dt_bias_eff.dtype == torch.bfloat16 and
+                self.a_log is not None and self.a_log.dtype in (torch.float, torch.bfloat16) and
+                self.norm.groups == 1 and not self.norm.gate_first and self.norm.gate_activation in ("silu", "sigmoid") and
+                self.norm.weight is not None and self.norm.weight.dtype in (torch.float, torch.bfloat16) and
+                norm_out_dtype in (torch.half, torch.float)
             ):
+                if self._fitq2_ba_wt is None:
+                    self._fitq2_ba_wt = torch.cat([
+                        self.b_proj.inner.get_weight_tensor(),
+                        self.a_proj.inner.get_weight_tensor(),
+                    ], dim = -1).T.contiguous()
+                    bb = self.b_proj.inner.get_bias_tensor()
+                    ab = self.a_proj.inner.get_bias_tensor()
+                    if bb is not None or ab is not None:
+                        nv = self.num_v_heads
+                        if bb is None:
+                            bb = torch.zeros(nv, dtype = torch.half, device = self.device)
+                        if ab is None:
+                            ab = torch.zeros(nv, dtype = torch.half, device = self.device)
+                        self._fitq2_ba_bias = torch.cat([bb, ab]).contiguous()
+
+                xh = x if x.dtype == torch.half else x.half()
+                if not xh.is_contiguous():
+                    xh = xh.contiguous()
+
+                if save_history and staged_conv is not None:
+                    conv_out = staged_conv
+                elif bsz * seqlen <= 32:
+                    conv_out = g_tensor_cache.get(self.device, (bsz, seqlen, self.fdim_qkv), torch.bfloat16, "s_conv")
+                else:
+                    conv_out = torch.empty((bsz, seqlen, self.fdim_qkv), dtype = torch.bfloat16, device = self.device)
+
+                if bsz * seqlen <= 32:
+                    out_norm = g_tensor_cache.get(self.device, (bsz, seqlen, self.num_v_heads * self.v_head_dim), norm_out_dtype, "s_caof")
+                else:
+                    out_norm = torch.empty((bsz, seqlen, self.num_v_heads * self.v_head_dim), dtype = norm_out_dtype, device = self.device)
+
+                if conv_state is None:
+                    cs = torch.zeros((bsz, self.fdim_qkv, self.conv_kernel_size), dtype = torch.bfloat16, device = self.device)
+                    c_slots = None
+                else:
+                    cs = conv_state
+                    c_slots = recurrent_slots
+
+                if recurrent_state is None:
+                    rs = torch.zeros((bsz, 1, self.num_v_heads, self.k_head_dim, self.v_head_dim), dtype = torch.float, device = self.device)
+                    r_slots = None
+                    r_slots_in = None
+                else:
+                    rs = recurrent_state
+                    r_slots = slots_scan
+                    r_slots_in = slots_scan_in if scan_history else None
+
+                ext.gdn_rocm_fused_step(
+                    xh,
+                    self._fitq2_ba_wt,
+                    self._fitq2_ba_bias,
+                    dt_bias_eff,
+                    self.a_log,
+                    qkv,
+                    cs,
+                    c_slots,
+                    self.conv1d_weight_flat,
+                    self.conv1d_bias,
+                    conv_out,
+                    beta,
+                    g,
+                    rs,
+                    z,
+                    self.norm.weight,
+                    out_norm,
+                    self.num_k_heads,
+                    self.num_v_heads,
+                    float(self.beta_scale),
+                    float(self.norm.rms_norm_eps),
+                    float(self.norm.constant_bias),
+                    r_slots,
+                    save_history,
+                    bool(spec_step),
+                    scan_history,
+                    r_slots_in,
+                    self.norm.gate_activation == "sigmoid",
+                )
+                del qkv, z, beta, g
+                return self.o_proj.forward(out_norm, params)
+
+            if bsz * seqlen <= 32 and can_ba_fast:
                 if self._fitq2_ba_wt is None:
                     self._fitq2_ba_wt = torch.cat([
                         self.b_proj.inner.get_weight_tensor(),

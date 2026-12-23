@@ -235,6 +235,78 @@ void gdn_ba_gate_gemv_gr
     float lower_bound = 0.0f
 );
 
+void gdn_ba_gate_gemv
+(
+    const at::Tensor& x,
+    const at::Tensor& w_t,
+    const c10::optional<at::Tensor>& bias,
+    const at::Tensor& dt_bias,
+    const at::Tensor& a_log,
+    at::Tensor& beta,
+    at::Tensor& g,
+    const float beta_scale,
+    int num_householder = 1,
+    bool has_lower_bound = false,
+    float lower_bound = 0.0f
+);
+
+// Fused recurrent gated delta rule + GatedRMSNorm (silu gate, groups=1, gate_first=false) for 128x128 heads:
+// eliminates intermediate core_attn_out global write/read and the gated_rms_norm kernel launch.
+void cuda_recurrent_gated_delta_rule_norm
+(
+    const at::Tensor& mixed_qkv,            // [bsz, seqlen, 2*Nk*128 + Nv*128] bf16
+    const at::Tensor& g,                    // [bsz, seqlen, Nv] fp32
+    const at::Tensor& beta,                 // [bsz, seqlen, Nv] bf16
+    at::Tensor& recurrent_state,            // [num_rows, history_stride, Nv, 128, 128] fp16 or fp32
+    const at::Tensor& z,                    // [bsz, seqlen, Nv, 128] (or flat) fp32 or bf16
+    const at::Tensor& norm_w,               // [128] fp32 or bf16
+    at::Tensor& out_norm,                   // [bsz, seqlen, Nv*128] (or 4D) fp16 or fp32
+    int num_k_heads,
+    int num_v_heads,
+    float norm_eps,
+    float norm_bias,
+    const c10::optional<at::Tensor>& slots,
+    bool history,
+    const c10::optional<at::Tensor>& slots_in = c10::nullopt,
+    bool gate_sigmoid = false
+);
+
+// Single-call fused GDN step for split-projection 128x128 GDN on ROCm/CUDA (seqlen <= 32, P=1):
+//   Launch 1: gdn_ba_gate_conv1d_kernel (ba GEMV + beta/g gate + token-major causal conv1d + SiLU)
+//   Launch 2: cuda_recurrent_gated_delta_rule_norm_kernel_128 (delta rule + fused gated RMSNorm)
+// Replaces 5 separate launches (gdn_ba_gemv, fused_op_2, conv1d, delta_rule, gated_rms_norm) with 2.
+void gdn_rocm_fused_step
+(
+    const at::Tensor& x,                    // [bsz, seqlen, k] half
+    const at::Tensor& ba_wt,                // [2*Nv, k] half
+    const c10::optional<at::Tensor>& ba_bias,   // [2*Nv] half
+    const at::Tensor& dt_bias,              // [Nv] bf16
+    const at::Tensor& a_log,                // [Nv] fp32 or bf16
+    const at::Tensor& qkv,                  // [bsz, seqlen, dim] half or fp32 (token-major)
+    at::Tensor& conv_state,                 // [num_slots, dim, state_size] bf16
+    const c10::optional<at::Tensor>& conv_slots,    // [bsz] int32
+    const at::Tensor& conv_weight,          // [dim, K] bf16
+    const c10::optional<at::Tensor>& conv_bias,     // [dim] bf16
+    at::Tensor& conv_out,                   // [bsz, seqlen, dim] bf16 (staged_conv when save_history)
+    at::Tensor& beta,                       // [bsz, seqlen, Nv] bf16
+    at::Tensor& g,                          // [bsz, seqlen, Nv] fp32
+    at::Tensor& recurrent_state,            // [num_rows, history_stride, Nv, 128, 128] fp16 or fp32
+    const at::Tensor& z,                    // [bsz, seqlen, Nv, 128] fp32 or bf16
+    const at::Tensor& norm_w,               // [128] fp32 or bf16
+    at::Tensor& out_norm,                   // [bsz, seqlen, Nv*128] fp16 or fp32
+    int num_k_heads,
+    int num_v_heads,
+    float beta_scale,
+    float norm_eps,
+    float norm_bias,
+    const c10::optional<at::Tensor>& slots_scan,
+    bool conv_history,
+    bool conv_incremental,
+    bool scan_history,
+    const c10::optional<at::Tensor>& slots_scan_in = c10::nullopt,
+    bool gate_sigmoid = false
+);
+
 // Gated DeltaProduct (P >= 1) gate op from raw fp32 b [B, S, H*P] and a [B, S, H] (contiguous
 // or column slices of a packed ba tensor) into expanded beta [B, S*P, H] bf16 and g [B, S*P, H] fp32.
 void gdp_ba_gate_op_gr
