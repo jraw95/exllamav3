@@ -567,6 +567,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
 
         self.is_quantized = False
         self.is_fitq2 = False
+        self._fitq2_tables = None
+        self._fitq2_tables_thresh = None
+        self._fitq2_shared_tables = None
+        self._fitq2_shared_thresh = None
         self.support_fused = False
         self.support_quant_paths = False
         self.multi_gate = None
@@ -631,6 +635,96 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.batch_recon = None
         self._cpu_init_state()
 
+    def _ensure_fitq2_moe_tables(self, params: dict):
+        """Lazily build device-resident FitQ 2.0 expert descriptor tables keyed by A16 threshold."""
+        if not self.is_fitq2 or not hasattr(ext, "fitq2_build_expert_table"):
+            return None
+        thresh = float(os.environ.get("EXL3_FITQ2_A16_MIN_BITS", "5"))
+        if self._fitq2_tables is not None and self._fitq2_tables_thresh == thresh:
+            return self._fitq2_tables
+        if self.expert_size % 128 != 0 or self.intermediate_size_padded % 128 != 0:
+            return None
+        if self.intermediate_size != self.intermediate_size_padded:
+            return None
+        gu_all = (self.gates + self.ups) if self.gated else self.ups
+        if not can_fuse_fitq2_linears(gu_all, params) or not can_fuse_fitq2_linears(self.downs, params):
+            return None
+        if any(l.inner.bias is not None for l in gu_all) or any(l.inner.bias is not None for l in self.downs):
+            return None
+        act_id = {"silu": 0, "gelu": 1, "relu2": 2}.get(self.activation_fn, -1)
+        if act_id < 0:
+            return None
+
+        def build(linears, k_dim, n_dim):
+            inners = [l.inner for l in linears]
+            return ext.fitq2_build_expert_table(
+                [a.streams_or_q for a in inners],
+                [a.s_row for a in inners],
+                [a.out_signs for a in inners],
+                [a.code.code_id for a in inners],
+                [a.unit for a in inners],
+                [a.code.bits >= thresh for a in inners],
+                k_dim,
+                n_dim,
+            )
+
+        gate_tbl = build(self.gates, self.expert_size, self.intermediate_size_padded) if self.gated else None
+        up_tbl = build(self.ups, self.expert_size, self.intermediate_size_padded)
+        down_tbl = build(self.downs, self.intermediate_size_padded, self.expert_size)
+        gu_split = any(l.inner.code.bits >= thresh for l in gu_all)
+        dn_split = any(l.inner.code.bits >= thresh for l in self.downs)
+        self._fitq2_tables = (
+            gate_tbl, up_tbl, down_tbl, self.ups[0].inner.sign_in, self.downs[0].inner.sign_in,
+            act_id, gu_split, dn_split,
+        )
+        self._fitq2_tables_thresh = thresh
+        return self._fitq2_tables
+
+    def _ensure_fitq2_shared_tables(self, params: dict):
+        """Lazily build single-expert FitQ 2.0 descriptor tables for a GatedMLP shared expert."""
+        se = self.shared_experts
+        if se is None or not isinstance(se, GatedMLP) or not hasattr(ext, "fitq2_shared_mlp_decode"):
+            return None
+        thresh = float(os.environ.get("EXL3_FITQ2_A16_MIN_BITS", "5"))
+        if self._fitq2_shared_tables is not None and self._fitq2_shared_thresh == thresh:
+            return self._fitq2_shared_tables
+        if len(se.gates) != 1 or len(se.ups) != 1 or len(se.downs) != 1:
+            return None
+        g, u, d = se.gates[0], se.ups[0], se.downs[0]
+        if not can_fuse_fitq2_linears((g, u), params) or not can_fuse_fitq2_linears((d,), params):
+            return None
+        if g.inner.bias is not None or u.inner.bias is not None or d.inner.bias is not None:
+            return None
+        k_in, interm, h_out = g.in_features, g.out_features, d.out_features
+        if k_in != self.hidden_size or h_out != self.hidden_size or d.in_features != interm:
+            return None
+        if k_in % 128 != 0 or interm % 128 != 0 or h_out % 128 != 0:
+            return None
+        act_id = {"silu": 0, "gelu": 1, "relu2": 2}.get(se.activation_fn, -1)
+        if act_id < 0:
+            return None
+
+        def build1(lin, k_dim, n_dim):
+            a = lin.inner
+            return ext.fitq2_build_expert_table(
+                [a.streams_or_q], [a.s_row], [a.out_signs],
+                [a.code.code_id], [a.unit], [a.code.bits >= thresh],
+                k_dim, n_dim,
+            )
+
+        self._fitq2_shared_tables = (
+            build1(g, k_in, interm),
+            build1(u, k_in, interm),
+            build1(d, interm, h_out),
+            u.inner.sign_in,
+            d.inner.sign_in,
+            interm,
+            act_id,
+            float(se.act_limit),
+        )
+        self._fitq2_shared_thresh = thresh
+        return self._fitq2_shared_tables
+
     def _swiglu_softcap_mul(self, g: torch.Tensor, u: torch.Tensor, a: torch.Tensor, limit: float):
         """Softcapped SwiGLU (Inkling2): softcap(g) * sigmoid(g) * softcap(u) -> a, softcap(x) = c * tanh(x / c)
         with c = act_limit for the gate and act_limit2 for the up projection. The sigmoid sees the raw gate"""
@@ -670,6 +764,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             print(f" !! Warning, partially quantized block-sparse MLP layer: {self.key}")
         self.is_quantized = (num_exl3_tensors > 0 and num_nonexl3_tensors == 0)
         self.is_fitq2 = (num_fitq2_tensors > 0 and num_exl3_tensors == 0 and num_other_tensors == 0)
+        self._fitq2_tables = None
+        self._fitq2_tables_thresh = None
+        self._fitq2_shared_tables = None
+        self._fitq2_shared_thresh = None
 
         # MultiLinear stores one bitrate and codebook per projection, so both must match across its experts.
         uniform_k = self.is_quantized and all(
@@ -1215,6 +1313,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
     @override
     def unload(self):
         self.cpu_unload()
+        self._fitq2_tables = None
+        self._fitq2_tables_thresh = None
+        self._fitq2_shared_tables = None
+        self._fitq2_shared_thresh = None
         self.bc = None
         self.bc_routable = None
         self.fused_mode_buffers = None
@@ -1238,6 +1340,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.bcast_sel_bsz1 = None
         self.bcast_weights_bsz1 = None
         self._lora_bank = None
+        self.is_fitq2 = False
+        self._fitq2_tables = None
+        self._fitq2_tables_thresh = None
         super().unload()
 
 
@@ -1556,6 +1661,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 cpu_partial, cpu_pending = self.cpu_split_submit(y, bsz, selected_experts, routing_weights)
 
         fhs_ext = None
+        fitq2_fused_shared = False
         if self.cpu_offload:
             if experts_lora:
                 raise RuntimeError(
@@ -1569,9 +1675,88 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         elif self.intermediate_size == 0 or self.num_local_experts == 0:
             final_hidden_states = torch.zeros(eshape, dtype = torch.float, device = y.device)
 
-        # Fused FitQ 2.0 single-token routed decode: batch all active gate+up projections in one
-        # shared-input WMMA launch, apply gated activation once, and share one input-rotation
-        # quantization across the active down projections.
+        # Fused FitQ 2.0 routed MoE fast paths (zero host sync on gfx12 ROCm WMMA).
+        elif (
+            self.is_fitq2 and not experts_lora and
+            "capture" not in params and "capture_sens" not in params and
+            self.num_local_experts == self.num_experts and
+            self.interm_div == 1.0 and
+            self.activation_fn in ("silu", "gelu", "relu2") and
+            os.environ.get("EXL3_FITQ2_MODE", "auto").lower() != "a16" and
+            y.is_cuda and getattr(ext, "HAS_FITQ2_ROCM_WMMA", False) and
+            self._ensure_fitq2_moe_tables(params) is not None
+        ):
+            gate_tbl, up_tbl, down_tbl, sign_gu, sign_dn, act_id, gu_split, dn_split = self._fitq2_tables
+            yc = y if y.is_contiguous() else y.contiguous()
+            if bsz <= 16 and self.num_experts_per_tok <= 32:
+                out_2d = torch.empty((bsz, self.expert_size), dtype = torch.float, device = y.device)
+                sel_c = selected_experts if selected_experts.is_contiguous() else selected_experts.contiguous()
+                rw_c = routing_weights if routing_weights.is_contiguous() else routing_weights.contiguous()
+                sh_args = (None, None, None, None, None, None)
+                if (
+                    self.shared_experts is not None and not bc_sh_exp and
+                    not self.alt_residual_channel and self.routed_pre_norm is None and
+                    self.latent_in is None and self.latent_out is None and
+                    self.routed_post_norm is None and self.shared_experts_post_norm is None and
+                    not self.tp_reduce and not (use_lora and (self._sh_fused_lora or self._shared_gate_lora))
+                ):
+                    sh_gate_w = None
+                    sh_gate_ok = True
+                    if self.shared_gate is not None:
+                        sg_in = self.shared_gate.inner
+                        if (
+                            self.shared_gate.quant_type == "fp16" and sg_in is not None and
+                            sg_in.bias is None and sg_in.weight.dtype == torch.half and
+                            sg_in.weight.is_contiguous() and sg_in.weight.numel() == self.hidden_size
+                        ):
+                            sh_gate_w = sg_in.weight
+                        else:
+                            sh_gate_ok = False
+                    if sh_gate_ok:
+                        sh_tbl = self._ensure_fitq2_shared_tables(params)
+                        if (
+                            sh_tbl is not None and self.gated and
+                            sh_tbl[5] == self.intermediate_size_padded and
+                            sh_tbl[6] == act_id and sh_tbl[7] == float(self.act_limit)
+                        ):
+                            sh_g, sh_u, sh_d, sgn_sh_gu, sgn_sh_dn, _, _, _ = sh_tbl
+                            sh_args = (sh_g, sh_u, sh_d, sgn_sh_gu, sgn_sh_dn, sh_gate_w)
+                            fitq2_fused_shared = True
+                ext.fitq2_moe_decode(
+                    yc, sel_c, rw_c, gate_tbl, up_tbl, down_tbl, sign_gu, sign_dn, out_2d,
+                    self.num_experts, self.expert_size, self.intermediate_size_padded, self.expert_size,
+                    act_id, float(self.act_limit), *sh_args,
+                )
+                final_hidden_states = out_2d.reshape(eshape)
+                self.ups[0].inner.dispatch_counts["int8"] += bsz * self.num_experts_per_tok * (3 if self.gated else 2)
+                if fitq2_fused_shared:
+                    self.shared_experts.ups[0].inner.dispatch_counts["int8"] += bsz * 3
+            else:
+                out_2d = torch.empty((bsz, self.expert_size), dtype = torch.float, device = y.device)
+                top_k = self.num_experts_per_tok
+                E = self.num_experts
+                step = 2048
+                for r0 in range(0, bsz, step):
+                    r1 = min(r0 + step, bsz)
+                    rc = r1 - r0
+                    sel_s = selected_experts[r0:r1].reshape(-1)
+                    rw_s = routing_weights[r0:r1].reshape(-1)
+                    tok_flat = buffered_interleaved_arange(rc, top_k, device = y.device)
+                    exp_sorted, order = sel_s.sort()
+                    tok_sorted = tok_flat[order]
+                    w_sorted = rw_s[order]
+                    inv_ord = torch.empty_like(order).scatter_(0, order, torch.arange(rc * top_k, device = y.device))
+                    bounds = torch.searchsorted(exp_sorted, _count_bins(y.device, E + 1, exp_sorted.dtype))
+                    ext.fitq2_moe_prefill(
+                        yc[r0:r1], tok_sorted, w_sorted, inv_ord, bounds,
+                        gate_tbl, up_tbl, down_tbl, sign_gu, sign_dn, out_2d[r0:r1],
+                        E, top_k, self.expert_size, self.intermediate_size_padded, self.expert_size,
+                        act_id, float(self.act_limit), gu_split, dn_split,
+                    )
+                final_hidden_states = out_2d.reshape(eshape)
+                self.ups[0].inner.dispatch_counts["int8"] += bsz * top_k * (3 if self.gated else 2)
+
+        # Fallback FitQ 2.0 single-token routed decode (A16 verification or non-table configs).
         elif (
             self.is_fitq2 and bsz == 1 and self.gated and not experts_lora and
             "capture" not in params and "capture_sens" not in params and
@@ -2109,8 +2294,47 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             final_hidden_states = self.routed_post_norm.forward(final_hidden_states, params)
 
         # Shared experts
-        if self.shared_experts and not bc_sh_exp:
+        if self.shared_experts and not bc_sh_exp and not fitq2_fused_shared:
+            fitq2_sh_done = False
             if (
+                shared_hidden_states is None and
+                bsz <= 16 and not pre_norm_reduce and
+                self.shared_experts_post_norm is None and
+                final_hidden_states.is_contiguous() and
+                "capture" not in params and "capture_sens" not in params and
+                not (use_lora and (self._sh_fused_lora or self._shared_gate_lora)) and
+                os.environ.get("EXL3_FITQ2_MODE", "auto").lower() != "a16" and
+                x.is_cuda and getattr(ext, "HAS_FITQ2_ROCM_WMMA", False)
+            ):
+                sh_gate_w = None
+                sh_gate_ok = True
+                if self.shared_gate is not None:
+                    sg_in = self.shared_gate.inner
+                    if (
+                        self.shared_gate.quant_type == "fp16" and sg_in is not None and
+                        sg_in.bias is None and sg_in.weight.dtype == torch.half and
+                        sg_in.weight.is_contiguous() and sg_in.weight.numel() == self.hidden_size
+                    ):
+                        sh_gate_w = sg_in.weight
+                    else:
+                        sh_gate_ok = False
+                if sh_gate_ok:
+                    sh_tbl = self._ensure_fitq2_shared_tables(params)
+                    if sh_tbl is not None:
+                        sh_g, sh_u, sh_d, sgn_gu, sgn_dn, sh_interm, sh_act_id, sh_act_lim = sh_tbl
+                        x2d = x.reshape(bsz, self.hidden_size)
+                        if not x2d.is_contiguous():
+                            x2d = x2d.contiguous()
+                        ext.fitq2_shared_mlp_decode(
+                            x2d, sh_g, sh_u, sh_d, sgn_gu, sgn_dn, sh_gate_w,
+                            final_hidden_states.view(bsz, self.hidden_size),
+                            self.hidden_size, sh_interm, self.hidden_size, sh_act_id, sh_act_lim,
+                        )
+                        self.shared_experts.ups[0].inner.dispatch_counts["int8"] += bsz * 3
+                        fitq2_sh_done = True
+            if fitq2_sh_done:
+                pass
+            elif (
                 shared_hidden_states is None and
                 _moe_sub_chunk > 0 and bsz > _moe_sub_chunk and
                 not pre_norm_reduce and self.shared_experts_post_norm is None and

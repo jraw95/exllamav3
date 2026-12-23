@@ -1371,8 +1371,41 @@ class Attention(Module):
                 del o_sub
             return out
 
+        qkv_pre = None
         if self.qsa_indexer is not None:
-            qsa_q_idx = self.qsa_indexer.update_planes(qsa_layer, x, self.rope, block_table, qsa_seqlens_cpu, params)
+            use_lora = params.get("use_lora", True)
+            if (
+                not isinstance(x, tuple) and
+                self.multi_qkv is None and self.multi_qg is None and self.multi_kv is None and
+                not self.use_k_as_v and self.g_proj is None and
+                not (use_lora and (self._lora_qkvg or has_runtime_lora(self.qsa_indexer.index_qk_proj))) and
+                can_fuse_fitq2_linears((self.q_proj, self.k_proj, self.v_proj, self.qsa_indexer.index_qk_proj), params)
+            ):
+                q, k, v, qk_idx = forward_fitq2_batch(
+                    [self.q_proj.inner, self.k_proj.inner, self.v_proj.inner, self.qsa_indexer.index_qk_proj.inner],
+                    x,
+                )
+                if self.interleaved_gate:
+                    if self.head_dim % 8 == 0 and q.dtype == torch.half:
+                        qg = q
+                        q = torch.empty((bsz, seqlen, self.num_q_heads, self.head_dim), dtype = torch.half, device = qg.device)
+                        g = torch.empty((bsz, seqlen, self.num_q_heads * self.head_dim), dtype = torch.half, device = qg.device)
+                        ext.deinterleave_qg(qg, q, g, self.head_dim)
+                    else:
+                        q, g = torch.chunk(q.view(bsz, seqlen, -1, self.head_dim * 2), 2, dim = -1)
+                        g = g.reshape(bsz, seqlen, -1)
+                else:
+                    g = None
+                qkv_pre = self.finish_qkv(q, k, v, g, bsz, seqlen, params, (x, x))
+                qsa_q_idx = self.qsa_indexer.update_planes(
+                    qsa_layer, x, self.rope, block_table, qsa_seqlens_cpu, params,
+                    seqlens = cache_seqlens, qk_pre = qk_idx, need_q = qsa_sparse,
+                )
+            else:
+                qsa_q_idx = self.qsa_indexer.update_planes(
+                    qsa_layer, x, self.rope, block_table, qsa_seqlens_cpu, params,
+                    seqlens = cache_seqlens, need_q = qsa_sparse,
+                )
 
         max_kv_len = None
         staging_pages = None
@@ -1397,6 +1430,7 @@ class Attention(Module):
             position, positions, position_ids, inv_freq,
             causal, non_causal_spans, simulate_kv_quant,
             qsa_sparse, qsa_q_idx, qsa_layer, qsa_seqlens_cpu, max_kv_len, staging_pages,
+            qkv_pre = qkv_pre,
         )
 
 
@@ -1422,8 +1456,9 @@ class Attention(Module):
         qsa_seqlens_cpu,
         max_kv_len: int | None,
         staging_pages: int | None,
+        qkv_pre = None,
     ):
-        q, k, v, g = self.project_qkv(x, params)
+        q, k, v, g = qkv_pre if qkv_pre is not None else self.project_qkv(x, params)
         rel_bias, sinks = self.query_extras(x, params)
 
         if self.q_norm:

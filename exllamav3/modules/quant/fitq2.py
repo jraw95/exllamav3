@@ -86,9 +86,11 @@ class LinearFITQ2(torch.nn.Module):
         if any(t.device != device for t in self.buffers()):
             raise ValueError("FitQ2 buffers must be on the same device")
         self.dispatch_counts = Counter()
+        self._gemv_plans = None
 
     def _apply(self, fn, recurse=True):
         orig_s_row = self.s_row
+        self._gemv_plans = None
         out = super()._apply(fn, recurse)
         if orig_s_row is not None and self.s_row is not None and self.s_row.dtype != torch.float32:
             if orig_s_row.is_meta and not self.s_row.is_meta:
@@ -106,6 +108,7 @@ class LinearFITQ2(torch.nn.Module):
         return total
 
     def unload(self):
+        self._gemv_plans = None
         self.streams_or_q = None
         self.s_row = None
         self.sign_in = None
@@ -174,13 +177,42 @@ def _get_gemv_workspace(device: torch.device, m: int, group):
     return buf["parts"], buf["counts"]
 
 
+def _get_gemv_plan(linears, dtypes, threshold):
+    first = linears[0]
+    plans = first._gemv_plans
+    if plans is None:
+        plans = first._gemv_plans = {}
+    key = (
+        tuple((id(a), a.streams_or_q.data_ptr(), a.s_row.data_ptr(), a.out_signs.data_ptr(), a.sign_in.data_ptr())
+              for a in linears),
+        tuple(dtypes),
+        threshold,
+    )
+    plan = plans.get(key)
+    if plan is None:
+        plan = ext.Fitq2GemvPlan(
+            [a.streams_or_q for a in linears],
+            [a.s_row for a in linears],
+            [a.out_signs for a in linears],
+            first.sign_in,
+            [a.code.code_id for a in linears],
+            [a.unit for a in linears],
+            [a.code.bits >= threshold for a in linears],
+            [dt == torch.float32 for dt in dtypes],
+        )
+        plans[key] = plan
+    return plan
+
+
 def _decode(linears, x, dtypes):
-    m, k = x.shape
-    hi, lo, q8, sx, cb16, cb8 = _get_decode_planes(x.device, m, k)
-    ext.fitq2_rot_quant_decode(x, linears[0].sign_in, hi, lo, q8, sx, cb16, cb8)
     threshold = float(os.environ.get("EXL3_FITQ2_A16_MIN_BITS", "5"))
     if not math.isfinite(threshold):
         raise ValueError("EXL3_FITQ2_A16_MIN_BITS must be finite")
+    if len(linears) <= 16 and hasattr(ext, "Fitq2GemvPlan"):
+        return _get_gemv_plan(linears, dtypes, threshold).run(x)
+    m, k = x.shape
+    hi, lo, q8, sx, cb16, cb8 = _get_decode_planes(x.device, m, k)
+    ext.fitq2_rot_quant_decode(x, linears[0].sign_in, hi, lo, q8, sx, cb16, cb8)
     outputs = []
     for start in range(0, len(linears), 16):
         group = linears[start:start + 16]

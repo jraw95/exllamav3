@@ -737,7 +737,7 @@ void fitq2_gemv_wmma(const Tensors& src, const Tensors& scales, const Tensors& s
     // 256 groups fill all wave slots. Long K benefits from an extra
     // 128 groups. Small expert lists spend more time merging
     // than reading weights beyond 128 groups (8192 units of 256 bytes).
-    const int target = k >= 16384 ? 384 : (total <= 8192 ? 128 : 256);
+    const int target = k >= 16384 ? 384 : (total <= 2048 ? 128 : 256);
     u32 slots = 0;
     for (size_t j = 0; j < size; j++)
     {
@@ -797,5 +797,1264 @@ void fitq2_gemv_wmma(const Tensors& src, const Tensors& scales, const Tensors& s
     else
         launch(std::integral_constant<int, 4>{});
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// ---------------------------------------------------------------------------
+// Stage D: Device-routed MoE decode and zero-sync grouped MoE prefill kernels
+// ---------------------------------------------------------------------------
+namespace
+{
+struct alignas(8) Fitq2ExpertDesc
+{
+    const uint8_t* src;
+    const float* scale;
+    const u32* signs;
+    float unit;
+    float centre;
+    u32 code;
+    u32 split;
+};
+
+struct TileTask
+{
+    u32 expert;
+    u32 row_start;
+    u32 row_count;
+};
+
+#if defined(__GFX12__)
+template <int I>
+__device__ __forceinline__ void decode_expert_block(const uint8_t* src, u32 n_blocks, u32 nb, u32 block, u32 b,
+                                                    v2i (&weights)[8])
+{
+    const TileReader<I> reader(src, n_blocks * 8, nb * 8);
+#pragma unroll
+    for (int i = 0; i < 8; i++)
+        weights[i] = reader.read(block * 8 + threadIdx.x / 32, b * 8 + i);
+}
+
+template <int... Is>
+__device__ __forceinline__ void decode_expert_any(const Fitq2ExpertDesc& d, u32 n_blocks, u32 nb, u32 block, u32 b,
+                                                  v2i (&weights)[8], std::integer_sequence<int, Is...>)
+{
+    ((d.code == Is ? decode_expert_block<Is>(d.src, n_blocks, nb, block, b, weights) : void()), ...);
+}
+
+__device__ __forceinline__ float eval_gated_act(float g, float u, int act_type, float limit, bool gated)
+{
+    float a;
+    if (act_type == 0) // silu
+    {
+        a = g / (1.f + expf(-g));
+    }
+    else if (act_type == 1) // gelu (tanh)
+    {
+        constexpr float k0 = 0.7978845608028654f;
+        constexpr float k1 = 0.044715f;
+        a = 0.5f * g * (1.f + tanhf(k0 * (g + k1 * g * g * g)));
+    }
+    else // relu2
+    {
+        float r = g > 0.f ? g : 0.f;
+        a = gated ? (r * r) : (r * r);
+    }
+    if (limit > 0.f)
+    {
+        if (a > limit) a = limit;
+        if (gated)
+        {
+            if (u > limit) u = limit;
+            else if (u < -limit) u = -limit;
+        }
+    }
+    return gated ? (a * u) : a;
+}
+#endif
+
+// Dual-rotation input quant + optional shared-expert sigmoid gate in a single launch.
+__global__ void fitq2_moe_quant_dual_kernel(Input in, const u32* __restrict__ sh_signs,
+                                            const __half* __restrict__ sh_gate_w, Planes out,
+                                            float* __restrict__ sh_scale)
+{
+#if defined(__GFX12__)
+    const u32 id = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const u32 lane = threadIdx.x & 31;
+    const u32 nb = in.k / 128;
+    const u32 total_r = in.rows * nb;
+    if (id < 2 * total_r)
+    {
+        const bool is_sh = id >= total_r;
+        const u32 lid = is_sh ? (id - total_r) : id;
+        const u32 row = lid / nb;
+        const u32 b = lid % nb;
+        const u32 col = b * 128 + lane * 4;
+        const size_t base = (size_t)row * in.k + col;
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+            v[i] = in.half ? __half2float(((const __half*)in.x)[base + i]) : ((const float*)in.x)[base + i];
+        rotate<true>(v, is_sh ? sh_signs : in.signs, col);
+        int mx = 0;
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+            mx = max(mx, __float_as_int(v[i]) & 0x7fffffff);
+        const float peak = __int_as_float(lred(mx, true));
+        const float s = peak > 0 ? peak / 32512.f : 1.f;
+        int sa = 0, s8 = 0;
+        u32 ph = 0, pl = 0, p8 = 0;
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+        {
+            int q = max(-32512, min(32512, (int)rintf(v[i] / s)));
+            const int e = (q + 128) >> 8;
+            sa += q;
+            s8 += e;
+            ph |= u32(q >> 8 & 255) << (8 * i);
+            pl |= u32(q & 255) << (8 * i);
+            p8 |= u32(e & 255) << (8 * i);
+        }
+        const size_t pos = (size_t)id * 32 + lane;
+        ((u32*)out.hi)[pos] = ph;
+        ((u32*)out.lo)[pos] = pl;
+        ((u32*)out.q8)[pos] = p8;
+        sa = lred(sa, false);
+        s8 = lred(s8, false);
+        if (!lane)
+        {
+            out.sx[id] = s;
+            out.cb16[id] = s * sa;
+            out.cb8[id] = s * 256.f * s8;
+        }
+    }
+    else if (id < 2 * total_r + in.rows)
+    {
+        const u32 b = id - 2 * total_r;
+        if (sh_gate_w)
+        {
+            float sum = 0.f;
+            const size_t base = (size_t)b * in.k;
+            for (u32 i = lane; i < in.k; i += 32)
+            {
+                float xv = in.half ? __half2float(((const __half*)in.x)[base + i])
+                                   : ((const float*)in.x)[base + i];
+                sum += xv * __half2float(sh_gate_w[i]);
+            }
+            for (int st = 1; st < 32; st *= 2)
+                sum += xrow(sum, st);
+            if (!lane)
+                sh_scale[b] = 1.f / (1.f + expf(-sum));
+        }
+        else if (!lane)
+        {
+            sh_scale[b] = 1.f;
+        }
+    }
+#endif
+}
+
+// Single-row-per-slot device-routed MoE WMMA kernel (decode B=1..16, optional fused shared expert).
+// When DualProj=true: projects both gate (first half of out_blocks) and up (second half) from x[row].
+// When DualProj=false: projects down from row [slot] and weights output by routing_weights or sh_scale.
+template <bool DualProj, bool OutHalf>
+__global__ __launch_bounds__(256) void fitq2_moe_decode_wmma_kernel(
+    const Fitq2ExpertDesc* __restrict__ primary_descs, const Fitq2ExpertDesc* __restrict__ second_descs,
+    const Fitq2ExpertDesc* __restrict__ sh_primary, const Fitq2ExpertDesc* __restrict__ sh_second,
+    const int64_t* __restrict__ sel_experts, const void* __restrict__ rw_ptr, bool rw_half,
+    const float* __restrict__ sh_scale, Planes x, void* __restrict__ out_a, void* __restrict__ out_b,
+    float* __restrict__ parts, int* __restrict__ counts, u32 slots, u32 bsz_in, u32 top_k, u32 slots_per_tok,
+    u32 n_blocks, u32 nb, u32 split_k)
+{
+#if defined(__GFX12__)
+    const u32 total_out = (DualProj ? 2u : 1u) * slots * n_blocks;
+    const u32 total_groups = total_out * split_k;
+    if (blockIdx.x >= total_groups)
+        return;
+
+    const u32 out_id = blockIdx.x / split_k;
+    const u32 k_slice = blockIdx.x % split_k;
+    const bool is_second = DualProj && (out_id >= slots * n_blocks);
+    const u32 local_id = is_second ? (out_id - slots * n_blocks) : out_id;
+    const u32 slot = local_id / n_blocks;
+    const u32 block = local_id % n_blocks;
+    const u32 b_idx = slot / slots_per_tok;
+    const u32 k_idx = slot % slots_per_tok;
+    const bool is_sh = (sh_primary != nullptr) && (k_idx == top_k);
+    const u32 routed_slot = b_idx * top_k + k_idx;
+    const u32 row = OutHalf ? (is_sh ? (bsz_in + b_idx) : b_idx) : slot;
+
+    const Fitq2ExpertDesc d = is_sh ? (is_second ? sh_second[0] : sh_primary[0])
+                                    : (is_second ? second_descs : primary_descs)[(u32)sel_experts[routed_slot]];
+
+    const u32 b_begin = nb * k_slice / split_k;
+    const u32 b_end = nb * (k_slice + 1) / split_k;
+    const u32 lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const u32 r = lane & 15, h = lane >> 4;
+    const int8_t* plane = d.split ? x.hi : x.q8;
+    const float* correction = d.split ? x.cb16 : x.cb8;
+
+    float f[8] = {};
+    for (u32 b = b_begin; b < b_end; b++)
+    {
+        v2i weights[8];
+        decode_expert_any(d, n_blocks, nb, block, b, weights, Codes{});
+        size_t off = ((size_t)row * nb + b) * 128 + h * 8;
+        v8i acc = {}, low = {};
+#pragma unroll
+        for (int i = 0; i < 8; i++)
+        {
+            v2i a = *(const v2i*)(plane + off + i * 16);
+            acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, weights[i], true, a, acc, false);
+        }
+        if (d.split)
+        {
+#pragma unroll
+            for (int i = 0; i < 8; i++)
+            {
+                v2i z = *(const v2i*)(x.lo + off + i * 16);
+                low = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, weights[i], false, z, low, false);
+            }
+            acc = acc * 256 + low;
+        }
+        u32 idx = row * nb + b;
+        float s = x.sx[idx] * (d.split ? 1.f : 256.f);
+        float c = correction[idx] * d.centre;
+#pragma unroll
+        for (int j = 0; j < 8; j++)
+            f[j] += float(acc[j]) * s - c;
+    }
+
+    __shared__ float part[128];
+    __shared__ int ready;
+    if (r == 0)
+    {
+#pragma unroll
+        for (int j = 0; j < 8; j++)
+            part[wave * 16 + h * 8 + j] = f[j];
+    }
+    __syncthreads();
+
+    if (split_k > 1)
+    {
+        if (wave == 0)
+            ((float4*)(parts + ((size_t)out_id * split_k + k_slice) * 128))[lane] = ((const float4*)part)[lane];
+        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+        __syncthreads();
+        if (!threadIdx.x)
+        {
+            ready = __scoped_atomic_fetch_add(counts + out_id, 1, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE) ==
+                    (int)(split_k - 1);
+            if (ready)
+                counts[out_id] = 0;
+        }
+        __syncthreads();
+        if (!ready)
+            return;
+        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+        if (wave == 0)
+        {
+            float4 sum = {};
+            for (u32 q = 0; q < split_k; q++)
+            {
+                float4 e = ((const float4*)(parts + ((size_t)out_id * split_k + q) * 128))[lane];
+                sum.x += e.x;
+                sum.y += e.y;
+                sum.z += e.z;
+                sum.w += e.w;
+            }
+            ((float4*)part)[lane] = sum;
+        }
+        __syncthreads();
+    }
+
+    if (wave == 0)
+    {
+        const u32 col = block * 128 + lane * 4;
+        float v[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+            v[j] = part[lane * 4 + j] * (d.unit * d.scale[col + j]);
+        rotate<false>(v, d.signs, col);
+        if constexpr (!DualProj)
+        {
+            if (is_sh)
+            {
+                float rw = sh_scale[b_idx];
+#pragma unroll
+                for (int j = 0; j < 4; j++)
+                    v[j] *= rw;
+            }
+            else if (rw_ptr)
+            {
+                float rw = rw_half ? __half2float(((const __half*)rw_ptr)[routed_slot])
+                                   : ((const float*)rw_ptr)[routed_slot];
+#pragma unroll
+                for (int j = 0; j < 4; j++)
+                    v[j] *= rw;
+            }
+        }
+        void* dst = is_second ? out_b : out_a;
+        store_output(dst, OutHalf, (size_t)slot * n_blocks * 128 + col, v);
+    }
+#endif
+}
+
+// Fused gated activation + input Sylvester Hadamard rotation + decode-plane quantization.
+__global__ void fitq2_act_rot_quant_kernel(const __half* __restrict__ g_buf, const __half* __restrict__ u_buf,
+                                           const u32* __restrict__ signs, const u32* __restrict__ sh_signs,
+                                           bool has_sh, u32 slots_per_tok, u32 top_k, Planes out, u32 rows,
+                                           u32 interm, int act_type, float act_limit, bool gated)
+{
+#if defined(__GFX12__)
+    const u32 id = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const u32 nb = interm / 128;
+    const u32 lane = threadIdx.x & 31;
+    if (id >= rows * nb)
+        return;
+    const u32 row = id / nb;
+    const u32 col = (id % nb) * 128 + lane * 4;
+    const size_t base = (size_t)row * interm + col;
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+    {
+        float uv = __half2float(u_buf[base + i]);
+        float gv = gated ? __half2float(g_buf[base + i]) : uv;
+        v[i] = eval_gated_act(gv, uv, act_type, act_limit, gated);
+    }
+    const u32* sgn = (has_sh && (row % slots_per_tok == top_k)) ? sh_signs : signs;
+    rotate<true>(v, sgn, col);
+    int mx = 0;
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+        mx = max(mx, __float_as_int(v[i]) & 0x7fffffff);
+    const float peak = __int_as_float(lred(mx, true));
+    const float s = peak > 0 ? peak / 32512.f : 1.f;
+    int sa = 0, s8 = 0;
+    u32 ph = 0, pl = 0, p8 = 0;
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+    {
+        int q = max(-32512, min(32512, (int)rintf(v[i] / s)));
+        const int e = (q + 128) >> 8;
+        sa += q;
+        s8 += e;
+        ph |= u32(q >> 8 & 255) << (8 * i);
+        pl |= u32(q & 255) << (8 * i);
+        p8 |= u32(e & 255) << (8 * i);
+    }
+    const size_t pos = (size_t)id * 32 + lane;
+    ((u32*)out.hi)[pos] = ph;
+    ((u32*)out.lo)[pos] = pl;
+    ((u32*)out.q8)[pos] = p8;
+    sa = lred(sa, false);
+    s8 = lred(s8, false);
+    if (!lane)
+    {
+        out.sx[id] = s;
+        out.cb16[id] = s * sa;
+        out.cb8[id] = s * 256.f * s8;
+    }
+#endif
+}
+
+// Deterministic zero-atomic reduction over top_k routed slots for decode [B, top_k, H] -> [B, H].
+__global__ void fitq2_moe_reduce_decode_kernel(const float* __restrict__ out_slots, float* __restrict__ out, u32 bsz,
+                                               u32 top_k, u32 h_out)
+{
+#if defined(__GFX12__)
+    const u32 id = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const u32 nb = h_out / 128;
+    const u32 lane = threadIdx.x & 31;
+    if (id >= bsz * nb)
+        return;
+    const u32 b = id / nb;
+    const u32 col4 = (id % nb) * 32 + lane;
+    const u32 stride4 = h_out / 4;
+    float4 acc = {};
+    for (u32 k = 0; k < top_k; k++)
+    {
+        float4 e = ((const float4*)out_slots)[(size_t)(b * top_k + k) * stride4 + col4];
+        acc.x += e.x;
+        acc.y += e.y;
+        acc.z += e.z;
+        acc.w += e.w;
+    }
+    ((float4*)out)[(size_t)b * stride4 + col4] = acc;
+#endif
+}
+
+// Build 64-row expert tiles on GPU (zero host sync).
+__global__ void fitq2_moe_plan_tiles_kernel(const int64_t* __restrict__ offsets, TileTask* __restrict__ tasks,
+                                            u32* __restrict__ num_tiles, u32 num_experts)
+{
+    if (threadIdx.x != 0)
+        return;
+    u32 count = 0;
+    for (u32 e = 0; e < num_experts; e++)
+    {
+        u32 s = (u32)offsets[e], end = (u32)offsets[e + 1];
+        for (u32 pos = s; pos < end; pos += 64)
+        {
+            u32 rc = (end - pos < 64) ? (end - pos) : 64;
+            tasks[count++] = {e, pos, rc};
+        }
+    }
+    *num_tiles = count;
+}
+
+// Grouped 64-row-tile MoE WMMA kernel for prefill/batched inference.
+// IndirectIn=true: gate+up (optional dual projection), gathers pre-quantized input rows via token_sorted.
+// IndirectIn=false: down projection on contiguous rows [r0..r0+rc), weights output by weight_sorted.
+template <bool DualProj, bool IndirectIn, bool OutHalf, bool AllowSplit>
+__global__ __launch_bounds__(256) void fitq2_moe_grouped_wmma_kernel(
+    const TileTask* __restrict__ tasks, const u32* __restrict__ num_tiles_ptr,
+    const Fitq2ExpertDesc* __restrict__ primary_descs, const Fitq2ExpertDesc* __restrict__ second_descs,
+    const int64_t* __restrict__ token_sorted, const void* __restrict__ weight_sorted, bool weight_half, Planes x,
+    void* __restrict__ out_a, void* __restrict__ out_b, u32 n_blocks, u32 nb)
+{
+#if defined(__GFX12__)
+    const u32 num_tiles = *num_tiles_ptr;
+    const u32 total_per_proj = num_tiles * n_blocks;
+    const u32 total_groups = (DualProj ? 2u : 1u) * total_per_proj;
+    if (blockIdx.x >= total_groups)
+        return;
+
+    const bool is_second = DualProj && (blockIdx.x >= total_per_proj);
+    const u32 local_id = is_second ? (blockIdx.x - total_per_proj) : blockIdx.x;
+    const u32 tile_id = local_id / n_blocks;
+    const u32 block = local_id % n_blocks;
+    const TileTask task = tasks[tile_id];
+    const u32 rc = task.row_count;
+    const u32 r0 = task.row_start;
+    const Fitq2ExpertDesc d = (is_second ? second_descs : primary_descs)[task.expert];
+
+    __shared__ u32 sm_tok[64];
+    if constexpr (IndirectIn)
+    {
+        if (threadIdx.x < rc)
+            sm_tok[threadIdx.x] = (u32)token_sorted[r0 + threadIdx.x];
+        __syncthreads();
+    }
+
+    const u32 lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const u32 r = lane & 15, h = lane >> 4;
+    const bool use_split = AllowSplit && (d.split != 0);
+    const int8_t* plane = use_split ? x.hi : x.q8;
+    const float* correction = use_split ? x.cb16 : x.cb8;
+    const u32 np = (rc + 15) / 16;
+
+    float f[4][8] = {};
+    for (u32 b = 0; b < nb; b++)
+    {
+        v2i weights[8];
+        decode_expert_any(d, n_blocks, nb, block, b, weights, Codes{});
+#pragma unroll
+        for (int p = 0; p < 4; p++)
+        {
+            if ((u32)p >= np)
+                break;
+            u32 local_m = mn((u32)p * 16 + r, rc - 1);
+            u32 row = IndirectIn ? sm_tok[local_m] : (r0 + local_m);
+            size_t off = ((size_t)row * nb + b) * 128 + h * 8;
+            v8i acc = {};
+#pragma unroll
+            for (int i = 0; i < 8; i++)
+            {
+                v2i a = *(const v2i*)(plane + off + i * 16);
+                acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, weights[i], true, a, acc, false);
+            }
+            if constexpr (AllowSplit)
+            {
+                if (use_split)
+                {
+                    v8i low = {};
+#pragma unroll
+                    for (int i = 0; i < 8; i++)
+                    {
+                        v2i z = *(const v2i*)(x.lo + off + i * 16);
+                        low = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, weights[i], false, z, low, false);
+                    }
+                    acc = acc * 256 + low;
+                }
+            }
+            u32 idx = row * nb + b;
+            float s = x.sx[idx] * (use_split ? 1.f : 256.f);
+            float c = correction[idx] * d.centre;
+#pragma unroll
+            for (int j = 0; j < 8; j++)
+                f[p][j] += float(acc[j]) * s - c;
+        }
+    }
+
+    __shared__ float part[64][128];
+#pragma unroll
+    for (int p = 0; p < 4; p++)
+    {
+        u32 m = (u32)p * 16 + r;
+        if (m < rc)
+        {
+#pragma unroll
+            for (int j = 0; j < 8; j++)
+                part[m][wave * 16 + h * 8 + j] = f[p][j];
+        }
+    }
+    __syncthreads();
+
+    const u32 col = block * 128 + lane * 4;
+    void* dst = is_second ? out_b : out_a;
+    for (u32 m = wave; m < rc; m += 8)
+    {
+        float v[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+            v[j] = part[m][lane * 4 + j] * (d.unit * d.scale[col + j]);
+        rotate<false>(v, d.signs, col);
+        if constexpr (!IndirectIn)
+        {
+            float rw = weight_half ? __half2float(((const __half*)weight_sorted)[r0 + m])
+                                   : ((const float*)weight_sorted)[r0 + m];
+#pragma unroll
+            for (int j = 0; j < 4; j++)
+                v[j] *= rw;
+        }
+        store_output(dst, OutHalf, (size_t)(r0 + m) * n_blocks * 128 + col, v);
+    }
+#endif
+}
+
+// Deterministic zero-atomic gather-reduce for prefill: out[t, c] = sum_k out_slots[inv_order[t*top_k + k], c].
+__global__ void fitq2_moe_scatter_reduce_kernel(const float* __restrict__ out_slots,
+                                                const int64_t* __restrict__ inv_order, float* __restrict__ out,
+                                                u32 num_tokens, u32 top_k, u32 valid_slots, u32 h_out)
+{
+#if defined(__GFX12__)
+    const u32 id = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const u32 nb = h_out / 128;
+    const u32 lane = threadIdx.x & 31;
+    if (id >= num_tokens * nb)
+        return;
+    const u32 t = id / nb;
+    const u32 col4 = (id % nb) * 32 + lane;
+    const u32 stride4 = h_out / 4;
+    float4 acc = {};
+    for (u32 k = 0; k < top_k; k++)
+    {
+        u32 slot = (u32)inv_order[(size_t)t * top_k + k];
+        if (slot < valid_slots)
+        {
+            float4 e = ((const float4*)out_slots)[(size_t)slot * stride4 + col4];
+            acc.x += e.x;
+            acc.y += e.y;
+            acc.z += e.z;
+            acc.w += e.w;
+        }
+    }
+    ((float4*)out)[(size_t)t * stride4 + col4] = acc;
+#endif
+}
+
+struct MoeScratch
+{
+    Tensor hi_gu, lo_gu, q8_gu, sx_gu, cb16_gu, cb8_gu;
+    Tensor g_buf, u_buf;
+    Tensor hi_d, lo_d, q8_d, sx_d, cb16_d, cb8_d;
+    Tensor out_slots;
+    Tensor parts, counts;
+    Tensor tasks, num_tiles;
+    Tensor sel_zeros, sh_scale;
+    Tensor gemv_parts, gemv_counts;
+    int64_t gu_mk = 0, gu_mb = 0, act_mi = 0, d_mb = 0, out_mh = 0, parts_elems = 0, counts_slots = 0, task_cap = 0;
+    int64_t gemv_parts_elems = 0, gemv_counts_slots = 0, sel_zeros_cap = 0, sh_scale_cap = 0;
+
+    Planes ensure_gu(const at::TensorOptions& opt, int64_t rows, int64_t k)
+    {
+        int64_t mk = rows * k, mb = rows * (k / 128);
+        if (gu_mk < mk)
+        {
+            hi_gu = at::empty({mk}, opt.dtype(at::kChar));
+            lo_gu = at::empty({mk}, opt.dtype(at::kByte));
+            q8_gu = at::empty({mk}, opt.dtype(at::kChar));
+            gu_mk = mk;
+        }
+        if (gu_mb < mb)
+        {
+            sx_gu = at::empty({mb}, opt.dtype(at::kFloat));
+            cb16_gu = at::empty({mb}, opt.dtype(at::kFloat));
+            cb8_gu = at::empty({mb}, opt.dtype(at::kFloat));
+            gu_mb = mb;
+        }
+        return {hi_gu.data_ptr<int8_t>(), lo_gu.data_ptr<uint8_t>(), q8_gu.data_ptr<int8_t>(),
+                sx_gu.data_ptr<float>(),  cb16_gu.data_ptr<float>(), cb8_gu.data_ptr<float>()};
+    }
+
+    Planes ensure_down(const at::TensorOptions& opt, int64_t slots, int64_t interm, bool gated)
+    {
+        int64_t mi = slots * interm, mb = slots * (interm / 128);
+        if (act_mi < mi)
+        {
+            g_buf = at::empty({mi}, opt.dtype(at::kHalf));
+            u_buf = at::empty({mi}, opt.dtype(at::kHalf));
+            hi_d = at::empty({mi}, opt.dtype(at::kChar));
+            lo_d = at::empty({mi}, opt.dtype(at::kByte));
+            q8_d = at::empty({mi}, opt.dtype(at::kChar));
+            act_mi = mi;
+        }
+        if (d_mb < mb)
+        {
+            sx_d = at::empty({mb}, opt.dtype(at::kFloat));
+            cb16_d = at::empty({mb}, opt.dtype(at::kFloat));
+            cb8_d = at::empty({mb}, opt.dtype(at::kFloat));
+            d_mb = mb;
+        }
+        (void)gated;
+        return {hi_d.data_ptr<int8_t>(), lo_d.data_ptr<uint8_t>(), q8_d.data_ptr<int8_t>(),
+                sx_d.data_ptr<float>(),  cb16_d.data_ptr<float>(), cb8_d.data_ptr<float>()};
+    }
+
+    void ensure_out(const at::TensorOptions& opt, int64_t slots, int64_t h_out)
+    {
+        int64_t mh = slots * h_out;
+        if (out_mh < mh)
+        {
+            out_slots = at::empty({mh}, opt.dtype(at::kFloat));
+            out_mh = mh;
+        }
+    }
+
+    void ensure_merge(const at::TensorOptions& opt, int64_t out_blocks, int64_t split_k)
+    {
+        int64_t elems = out_blocks * split_k * 128;
+        if (parts_elems < elems)
+        {
+            parts = at::empty({elems}, opt.dtype(at::kFloat));
+            parts_elems = elems;
+        }
+        if (counts_slots < out_blocks)
+        {
+            counts = at::zeros({out_blocks}, opt.dtype(at::kInt));
+            counts_slots = out_blocks;
+        }
+    }
+
+    void ensure_tasks(const at::TensorOptions& opt, int64_t max_tiles)
+    {
+        if (task_cap < max_tiles)
+        {
+            tasks = at::empty({max_tiles * (int64_t)sizeof(TileTask)}, opt.dtype(at::kByte));
+            task_cap = max_tiles;
+        }
+        if (!num_tiles.defined())
+            num_tiles = at::empty({1}, opt.dtype(at::kInt));
+    }
+
+    int64_t* ensure_sel_zeros(const at::TensorOptions& opt, int64_t n)
+    {
+        if (sel_zeros_cap < n)
+        {
+            sel_zeros = at::zeros({n}, opt.dtype(at::kLong));
+            sel_zeros_cap = n;
+        }
+        return sel_zeros.data_ptr<int64_t>();
+    }
+
+    float* ensure_sh_scale(const at::TensorOptions& opt, int64_t n)
+    {
+        if (sh_scale_cap < n)
+        {
+            sh_scale = at::empty({n}, opt.dtype(at::kFloat));
+            sh_scale_cap = n;
+        }
+        return sh_scale.data_ptr<float>();
+    }
+
+    void ensure_gemv(const at::TensorOptions& opt, int64_t slots, int64_t m)
+    {
+        int64_t elems = slots * m * 128;
+        if (gemv_parts_elems < elems)
+        {
+            gemv_parts = at::empty({elems}, opt.dtype(at::kFloat));
+            gemv_parts_elems = elems;
+        }
+        if (gemv_counts_slots < slots)
+        {
+            gemv_counts = at::zeros({slots}, opt.dtype(at::kInt));
+            gemv_counts_slots = slots;
+        }
+    }
+};
+
+// Fused sigmoid(x[b] . w) * src[b, c] + dst[b, c] -> dst[b, c] (one workgroup per row b when H<=4096, or block-grid).
+__global__ void fitq2_add_sigmoid_gate_kernel(const float* __restrict__ src, const void* __restrict__ x, bool x_half,
+                                              const __half* __restrict__ gate_w, float* __restrict__ dst, u32 bsz,
+                                              u32 k_in, u32 h_out)
+{
+#if defined(__GFX12__)
+    const u32 b = blockIdx.x;
+    if (b >= bsz)
+        return;
+    float scale = 1.f;
+    if (gate_w)
+    {
+        float sum = 0.f;
+        for (u32 i = threadIdx.x; i < k_in; i += blockDim.x)
+        {
+            float xv = x_half ? __half2float(((const __half*)x)[(size_t)b * k_in + i])
+                              : ((const float*)x)[(size_t)b * k_in + i];
+            sum += xv * __half2float(gate_w[i]);
+        }
+        // Wave + block reduction
+        for (int st = 1; st < 32; st *= 2)
+            sum += xrow(sum, st);
+        __shared__ float sm[8];
+        if ((threadIdx.x & 31) == 0)
+            sm[threadIdx.x >> 5] = sum;
+        __syncthreads();
+        if (threadIdx.x == 0)
+        {
+            float tot = 0.f;
+            for (int w = 0; w < 8; w++)
+                tot += sm[w];
+            sm[0] = 1.f / (1.f + expf(-tot));
+        }
+        __syncthreads();
+        scale = sm[0];
+    }
+    const u32 stride4 = h_out / 4;
+    for (u32 c4 = threadIdx.x; c4 < stride4; c4 += blockDim.x)
+    {
+        float4 s = ((const float4*)src)[(size_t)b * stride4 + c4];
+        float4 d = ((const float4*)dst)[(size_t)b * stride4 + c4];
+        d.x += s.x * scale;
+        d.y += s.y * scale;
+        d.z += s.z * scale;
+        d.w += s.w * scale;
+        ((float4*)dst)[(size_t)b * stride4 + c4] = d;
+    }
+#endif
+}
+
+MoeScratch& moe_scratch(int dev_idx)
+{
+    static MoeScratch pool[16];
+    TORCH_CHECK(dev_idx >= 0 && dev_idx < 16, "Unsupported GPU device index");
+    return pool[dev_idx];
+}
+} // namespace
+
+Tensor fitq2_build_expert_table(const Tensors& src, const Tensors& scales, const Tensors& signs,
+                                const std::vector<int>& codes, const std::vector<float>& units,
+                                const std::vector<bool>& split, int k, int n)
+{
+    size_t e = src.size();
+    TORCH_CHECK(e > 0 && scales.size() == e && signs.size() == e && codes.size() == e && units.size() == e &&
+                    split.size() == e,
+                "Expected matching non-empty expert descriptor lists");
+    TORCH_CHECK(k > 0 && k % 128 == 0 && n > 0 && n % 128 == 0, "Expected K and N divisible by 128");
+    Context ctx(src[0]);
+    std::vector<Fitq2ExpertDesc> host(e);
+    for (size_t i = 0; i < e; i++)
+    {
+        Weights w(ctx, src[i], codes[i]);
+        TORCH_CHECK((int)w.tk * 16 == k && (int)w.tn * 16 == n, "Expert shape mismatch in table");
+        ctx.check(scales[i], at::kFloat, {n});
+        TORCH_CHECK(std::isfinite(units[i]) && units[i] > 0 && (w.index != 15 || units[i] == 1),
+                    "Invalid FitQ2 unit");
+        host[i] = {w.src, scales[i].data_ptr<float>(), ctx.signs(signs[i], n), units[i], w.code.centre, w.index,
+                   split[i] ? 1u : 0u};
+    }
+    Tensor cpu = at::empty({(int64_t)(e * sizeof(Fitq2ExpertDesc))}, at::TensorOptions().dtype(at::kByte));
+    memcpy(cpu.data_ptr(), host.data(), e * sizeof(Fitq2ExpertDesc));
+    return cpu.to(ctx.device);
+}
+
+void fitq2_moe_decode(Tensor x, Tensor selected_experts, Tensor routing_weights, OptionalTensor gate_table,
+                      Tensor up_table, Tensor down_table, Tensor sign_in_gu, Tensor sign_in_down, Tensor out,
+                      int num_experts, int k_in, int interm, int h_out, int act_type, float act_limit,
+                      OptionalTensor sh_gate_table, OptionalTensor sh_up_table, OptionalTensor sh_down_table,
+                      OptionalTensor sh_sign_in_gu, OptionalTensor sh_sign_in_down, OptionalTensor sh_gate_w)
+{
+    Context ctx(x);
+    TORCH_CHECK(x.dim() == 2 && x.size(0) >= 1 && x.size(0) <= 16 && x.size(1) == k_in,
+                "Expected x [1..16, K_in]");
+    TORCH_CHECK(k_in % 128 == 0 && interm % 128 == 0 && h_out % 128 == 0, "Expected 128-aligned MoE dims");
+    TORCH_CHECK(act_type >= 0 && act_type <= 2, "Unsupported FitQ2 MoE activation");
+    const int bsz = x.size(0);
+    TORCH_CHECK(selected_experts.dim() == 2 && selected_experts.size(0) == bsz && selected_experts.is_contiguous() &&
+                    selected_experts.scalar_type() == at::kLong && selected_experts.device() == ctx.device,
+                "Expected contiguous int64 selected_experts [B, top_k]");
+    const int top_k = selected_experts.size(1);
+    TORCH_CHECK(top_k >= 1 && top_k <= 32, "Expected 1 <= top_k <= 32");
+    TORCH_CHECK(routing_weights.dim() == 2 && routing_weights.sizes() == selected_experts.sizes() &&
+                    routing_weights.is_contiguous() && routing_weights.device() == ctx.device &&
+                    (routing_weights.scalar_type() == at::kHalf || routing_weights.scalar_type() == at::kFloat),
+                "Expected contiguous half/float routing_weights [B, top_k]");
+    const int64_t tbl_bytes = (int64_t)num_experts * sizeof(Fitq2ExpertDesc);
+    const bool gated = gate_table.has_value() && gate_table->numel() > 0;
+    if (gated)
+        ctx.check(*gate_table, at::kByte, {tbl_bytes}, 8);
+    ctx.check(up_table, at::kByte, {tbl_bytes}, 8);
+    ctx.check(down_table, at::kByte, {tbl_bytes}, 8);
+    ctx.check(out, at::kFloat, {bsz, h_out}, 16);
+
+    const bool has_sh = sh_up_table.has_value() && sh_up_table->numel() > 0;
+    const Fitq2ExpertDesc* sh_gate_ptr = nullptr;
+    const Fitq2ExpertDesc* sh_up_ptr = nullptr;
+    const Fitq2ExpertDesc* sh_down_ptr = nullptr;
+    const u32* sgn_sh_gu = nullptr;
+    const u32* sgn_sh_down = nullptr;
+    const __half* sh_gate_w_ptr = nullptr;
+    if (has_sh)
+    {
+        const int64_t one_bytes = (int64_t)sizeof(Fitq2ExpertDesc);
+        if (gated)
+        {
+            TORCH_CHECK(sh_gate_table.has_value() && sh_gate_table->numel() == one_bytes,
+                        "Expected 1-expert sh_gate_table");
+            ctx.check(*sh_gate_table, at::kByte, {one_bytes}, 8);
+            sh_gate_ptr = (const Fitq2ExpertDesc*)sh_gate_table->data_ptr();
+        }
+        ctx.check(*sh_up_table, at::kByte, {one_bytes}, 8);
+        TORCH_CHECK(sh_down_table.has_value() && sh_down_table->numel() == one_bytes,
+                    "Expected 1-expert sh_down_table");
+        ctx.check(*sh_down_table, at::kByte, {one_bytes}, 8);
+        sh_up_ptr = (const Fitq2ExpertDesc*)sh_up_table->data_ptr();
+        sh_down_ptr = (const Fitq2ExpertDesc*)sh_down_table->data_ptr();
+        if (sh_sign_in_gu.has_value())
+            sgn_sh_gu = ctx.signs(*sh_sign_in_gu, k_in);
+        if (sh_sign_in_down.has_value())
+            sgn_sh_down = ctx.signs(*sh_sign_in_down, interm);
+        if (sh_gate_w.has_value() && sh_gate_w->numel() > 0)
+        {
+            TORCH_CHECK(sh_gate_w->device() == ctx.device && sh_gate_w->is_contiguous() &&
+                            sh_gate_w->scalar_type() == at::kHalf && sh_gate_w->numel() == k_in,
+                        "Expected contiguous half sh_gate_w of K_in elements");
+            sh_gate_w_ptr = (const __half*)sh_gate_w->data_ptr();
+        }
+    }
+
+    auto in = ctx.input(x, sign_in_gu);
+    const u32* sgn_down = ctx.signs(sign_in_down, interm);
+    const int slots_per_tok = top_k + (has_sh ? 1 : 0);
+    const int slots = bsz * slots_per_tok;
+    auto& sc = moe_scratch(ctx.device.index());
+    auto opt = x.options();
+    Planes x_gu = sc.ensure_gu(opt, has_sh ? (2 * bsz) : bsz, k_in);
+    Planes x_d = sc.ensure_down(opt, slots, interm, gated);
+    sc.ensure_out(opt, slots, h_out);
+    float* sh_scale_ptr = has_sh ? sc.ensure_sh_scale(opt, bsz) : nullptr;
+
+    // 1. Rotate and quantize input (plus shared rotation & sigmoid gate if fused).
+    const u32 nb_in = k_in / 128;
+    if (has_sh)
+    {
+        const u32 q_waves = (u32)(2 * bsz * nb_in + bsz);
+        fitq2_moe_quant_dual_kernel<<<fitq2_pad_grid((q_waves + 7) / 8, 8), 256, 0, ctx.stream>>>(
+            in, sgn_sh_gu, sh_gate_w_ptr, x_gu, sh_scale_ptr);
+    }
+    else
+    {
+        quant_blocks<<<fitq2_pad_grid((x.numel() + 1023) / 1024, 8), 256, 0, ctx.stream>>>(in, x_gu);
+    }
+
+    // 2. Device-routed gate + up WMMA (+ optional fused shared expert).
+    const u32 n_blocks_i = interm / 128;
+    const u32 gu_out_blocks = (gated ? 2u : 1u) * (u32)slots * n_blocks_i;
+    u32 sk_gu = 1;
+    while (sk_gu * gu_out_blocks < 256 && sk_gu * 2 <= nb_in && nb_in % (sk_gu * 2) == 0)
+        sk_gu *= 2;
+    if (sk_gu > 1)
+        sc.ensure_merge(opt, gu_out_blocks, sk_gu);
+    const auto* gate_ptr = gated ? (const Fitq2ExpertDesc*)gate_table->data_ptr() : nullptr;
+    const auto* up_ptr = (const Fitq2ExpertDesc*)up_table.data_ptr();
+    const auto* down_ptr = (const Fitq2ExpertDesc*)down_table.data_ptr();
+    const int64_t* sel_ptr = selected_experts.data_ptr<int64_t>();
+    if (gated)
+    {
+        fitq2_moe_decode_wmma_kernel<true, true><<<fitq2_pad_grid(gu_out_blocks * sk_gu, 8), 256, 0, ctx.stream>>>(
+            gate_ptr, up_ptr, sh_gate_ptr, sh_up_ptr, sel_ptr, nullptr, false, sh_scale_ptr, x_gu,
+            sc.g_buf.data_ptr(), sc.u_buf.data_ptr(), sk_gu > 1 ? sc.parts.data_ptr<float>() : nullptr,
+            sk_gu > 1 ? sc.counts.data_ptr<int>() : nullptr, slots, bsz, top_k, slots_per_tok, n_blocks_i, nb_in,
+            sk_gu);
+    }
+    else
+    {
+        fitq2_moe_decode_wmma_kernel<false, true><<<fitq2_pad_grid(gu_out_blocks * sk_gu, 8), 256, 0, ctx.stream>>>(
+            up_ptr, nullptr, sh_up_ptr, nullptr, sel_ptr, nullptr, false, sh_scale_ptr, x_gu, sc.u_buf.data_ptr(),
+            nullptr, sk_gu > 1 ? sc.parts.data_ptr<float>() : nullptr,
+            sk_gu > 1 ? sc.counts.data_ptr<int>() : nullptr, slots, bsz, top_k, slots_per_tok, n_blocks_i, nb_in,
+            sk_gu);
+    }
+
+    // 3. Fused gated activation + Hadamard rotation + quantization for down_proj.
+    const u32 act_waves = (u32)slots * n_blocks_i;
+    fitq2_act_rot_quant_kernel<<<fitq2_pad_grid((act_waves + 7) / 8, 8), 256, 0, ctx.stream>>>(
+        (const __half*)sc.g_buf.data_ptr(), (const __half*)sc.u_buf.data_ptr(), sgn_down, sgn_sh_down, has_sh,
+        slots_per_tok, top_k, x_d, slots, interm, act_type, act_limit, gated);
+
+    // 4. Device-routed weighted down WMMA (target 256 workgroups = 2048 waves across 64 CUs).
+    const u32 n_blocks_h = h_out / 128;
+    const u32 nb_d = interm / 128;
+    const u32 dn_out_blocks = (u32)slots * n_blocks_h;
+    u32 sk_dn = 1;
+    while (sk_dn * dn_out_blocks < 256 && sk_dn * 2 <= nb_d && nb_d % (sk_dn * 2) == 0)
+        sk_dn *= 2;
+    if (sk_dn > 1)
+        sc.ensure_merge(opt, dn_out_blocks, sk_dn);
+    fitq2_moe_decode_wmma_kernel<false, false><<<fitq2_pad_grid(dn_out_blocks * sk_dn, 8), 256, 0, ctx.stream>>>(
+        down_ptr, nullptr, sh_down_ptr, nullptr, sel_ptr, routing_weights.data_ptr(),
+        routing_weights.scalar_type() == at::kHalf, sh_scale_ptr, x_d, sc.out_slots.data_ptr(), nullptr,
+        sk_dn > 1 ? sc.parts.data_ptr<float>() : nullptr, sk_dn > 1 ? sc.counts.data_ptr<int>() : nullptr, slots, bsz,
+        top_k, slots_per_tok, n_blocks_h, nb_d, sk_dn);
+
+    // 5. Deterministic zero-atomic sum across all slots (routed + optional shared).
+    const u32 red_waves = (u32)bsz * n_blocks_h;
+    fitq2_moe_reduce_decode_kernel<<<fitq2_pad_grid((red_waves + 7) / 8, 8), 256, 0, ctx.stream>>>(
+        sc.out_slots.data_ptr<float>(), out.data_ptr<float>(), bsz, slots_per_tok, h_out);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void fitq2_moe_prefill(Tensor x, Tensor token_sorted, Tensor weight_sorted, Tensor inv_order, Tensor expert_offsets,
+                       OptionalTensor gate_table, Tensor up_table, Tensor down_table, Tensor sign_in_gu,
+                       Tensor sign_in_down, Tensor out, int num_experts, int top_k, int k_in, int interm, int h_out,
+                       int act_type, float act_limit, bool allow_split_gu, bool allow_split_dn)
+{
+    Context ctx(x);
+    TORCH_CHECK(x.dim() == 2 && x.size(0) >= 1 && x.size(1) == k_in, "Expected x [M, K_in]");
+    TORCH_CHECK(k_in % 128 == 0 && interm % 128 == 0 && h_out % 128 == 0, "Expected 128-aligned MoE dims");
+    TORCH_CHECK(act_type >= 0 && act_type <= 2, "Unsupported FitQ2 MoE activation");
+    const int64_t m = x.size(0);
+    const int64_t total_a = m * top_k;
+    ctx.check(token_sorted, at::kLong, {total_a});
+    ctx.check(inv_order, at::kLong, {total_a});
+    TORCH_CHECK(weight_sorted.dim() == 1 && weight_sorted.size(0) == total_a && weight_sorted.is_contiguous() &&
+                    weight_sorted.device() == ctx.device &&
+                    (weight_sorted.scalar_type() == at::kHalf || weight_sorted.scalar_type() == at::kFloat),
+                "Expected contiguous half/float weight_sorted [A]");
+    TORCH_CHECK(expert_offsets.dim() == 1 && expert_offsets.size(0) >= num_experts + 1 &&
+                    expert_offsets.is_contiguous() && expert_offsets.scalar_type() == at::kLong &&
+                    expert_offsets.device() == ctx.device,
+                "Expected contiguous int64 expert_offsets [>= E+1]");
+    const int64_t tbl_bytes = (int64_t)num_experts * sizeof(Fitq2ExpertDesc);
+    const bool gated = gate_table.has_value() && gate_table->numel() > 0;
+    if (gated)
+        ctx.check(*gate_table, at::kByte, {tbl_bytes}, 8);
+    ctx.check(up_table, at::kByte, {tbl_bytes}, 8);
+    ctx.check(down_table, at::kByte, {tbl_bytes}, 8);
+    ctx.check(out, at::kFloat, {m, h_out}, 16);
+
+    auto in = ctx.input(x, sign_in_gu);
+    const u32* sgn_down = ctx.signs(sign_in_down, interm);
+    auto& sc = moe_scratch(ctx.device.index());
+    auto opt = x.options();
+    Planes x_gu = sc.ensure_gu(opt, m, k_in);
+    Planes x_d = sc.ensure_down(opt, total_a, interm, gated);
+    sc.ensure_out(opt, total_a, h_out);
+    const int64_t max_tiles = total_a / 64 + std::min<int64_t>(total_a, num_experts);
+    sc.ensure_tasks(opt, max_tiles);
+
+    // 1. Plan 64-row expert tiles on GPU (zero host sync) and quantize x once.
+    fitq2_moe_plan_tiles_kernel<<<1, 256, 0, ctx.stream>>>(
+        expert_offsets.data_ptr<int64_t>(), (TileTask*)sc.tasks.data_ptr(), (u32*)sc.num_tiles.data_ptr(),
+        (u32)num_experts);
+    quant_blocks<<<fitq2_pad_grid((x.numel() + 1023) / 1024, 8), 256, 0, ctx.stream>>>(in, x_gu);
+
+    // 2. Grouped gate + up WMMA across all active experts in one launch.
+    const u32 n_blocks_i = interm / 128;
+    const u32 nb_in = k_in / 128;
+    const auto* gate_ptr = gated ? (const Fitq2ExpertDesc*)gate_table->data_ptr() : nullptr;
+    const auto* up_ptr = (const Fitq2ExpertDesc*)up_table.data_ptr();
+    const auto* down_ptr = (const Fitq2ExpertDesc*)down_table.data_ptr();
+    const u32 gu_grid = (u32)((gated ? 2 : 1) * max_tiles * n_blocks_i);
+    if (gated)
+    {
+        if (allow_split_gu)
+            fitq2_moe_grouped_wmma_kernel<true, true, true, true><<<fitq2_pad_grid(gu_grid, 8), 256, 0, ctx.stream>>>(
+                (const TileTask*)sc.tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), gate_ptr, up_ptr,
+                token_sorted.data_ptr<int64_t>(), nullptr, false, x_gu, sc.g_buf.data_ptr(), sc.u_buf.data_ptr(),
+                n_blocks_i, nb_in);
+        else
+            fitq2_moe_grouped_wmma_kernel<true, true, true, false><<<fitq2_pad_grid(gu_grid, 8), 256, 0, ctx.stream>>>(
+                (const TileTask*)sc.tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), gate_ptr, up_ptr,
+                token_sorted.data_ptr<int64_t>(), nullptr, false, x_gu, sc.g_buf.data_ptr(), sc.u_buf.data_ptr(),
+                n_blocks_i, nb_in);
+    }
+    else
+    {
+        if (allow_split_gu)
+            fitq2_moe_grouped_wmma_kernel<false, true, true, true><<<fitq2_pad_grid(gu_grid, 8), 256, 0, ctx.stream>>>(
+                (const TileTask*)sc.tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), up_ptr, nullptr,
+                token_sorted.data_ptr<int64_t>(), nullptr, false, x_gu, sc.u_buf.data_ptr(), nullptr, n_blocks_i,
+                nb_in);
+        else
+            fitq2_moe_grouped_wmma_kernel<false, true, true, false><<<fitq2_pad_grid(gu_grid, 8), 256, 0, ctx.stream>>>(
+                (const TileTask*)sc.tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), up_ptr, nullptr,
+                token_sorted.data_ptr<int64_t>(), nullptr, false, x_gu, sc.u_buf.data_ptr(), nullptr, n_blocks_i,
+                nb_in);
+    }
+
+    // 3. Fused gated activation + Hadamard rotation + quantization for all routed assignments.
+    const u32 act_waves = (u32)(total_a * n_blocks_i);
+    fitq2_act_rot_quant_kernel<<<fitq2_pad_grid((act_waves + 7) / 8, 8), 256, 0, ctx.stream>>>(
+        (const __half*)sc.g_buf.data_ptr(), (const __half*)sc.u_buf.data_ptr(), sgn_down, nullptr, false, 1, 1, x_d,
+        (u32)total_a, interm, act_type, act_limit, gated);
+
+    // 4. Grouped weighted down WMMA across all active experts in one launch.
+    const u32 n_blocks_h = h_out / 128;
+    const u32 nb_d = interm / 128;
+    const u32 dn_grid = (u32)(max_tiles * n_blocks_h);
+    if (allow_split_dn)
+        fitq2_moe_grouped_wmma_kernel<false, false, false, true><<<fitq2_pad_grid(dn_grid, 8), 256, 0, ctx.stream>>>(
+            (const TileTask*)sc.tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), down_ptr, nullptr, nullptr,
+            weight_sorted.data_ptr(), weight_sorted.scalar_type() == at::kHalf, x_d, sc.out_slots.data_ptr(), nullptr,
+            n_blocks_h, nb_d);
+    else
+        fitq2_moe_grouped_wmma_kernel<false, false, false, false><<<fitq2_pad_grid(dn_grid, 8), 256, 0, ctx.stream>>>(
+            (const TileTask*)sc.tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), down_ptr, nullptr, nullptr,
+            weight_sorted.data_ptr(), weight_sorted.scalar_type() == at::kHalf, x_d, sc.out_slots.data_ptr(), nullptr,
+            n_blocks_h, nb_d);
+
+    // 5. Deterministic zero-atomic gather-reduce back into token order.
+    const u32 red_waves = (u32)(m * n_blocks_h);
+    fitq2_moe_scatter_reduce_kernel<<<fitq2_pad_grid((red_waves + 7) / 8, 8), 256, 0, ctx.stream>>>(
+        sc.out_slots.data_ptr<float>(), inv_order.data_ptr<int64_t>(), out.data_ptr<float>(), (u32)m, (u32)top_k,
+        (u32)total_a, h_out);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void fitq2_shared_mlp_decode(Tensor x, OptionalTensor gate_table, Tensor up_table, Tensor down_table,
+                             Tensor sign_in_gu, Tensor sign_in_down, OptionalTensor shared_gate_w, Tensor out_accum,
+                             int k_in, int interm, int h_out, int act_type, float act_limit)
+{
+    Context ctx(x);
+    TORCH_CHECK(x.dim() == 2 && x.size(0) >= 1 && x.size(0) <= 16 && x.size(1) == k_in,
+                "Expected x [1..16, K_in]");
+    TORCH_CHECK(k_in % 128 == 0 && interm % 128 == 0 && h_out % 128 == 0, "Expected 128-aligned MLP dims");
+    TORCH_CHECK(act_type >= 0 && act_type <= 2, "Unsupported FitQ2 MLP activation");
+    const int bsz = x.size(0);
+    const int64_t tbl_bytes = (int64_t)sizeof(Fitq2ExpertDesc);
+    const bool gated = gate_table.has_value() && gate_table->numel() > 0;
+    if (gated)
+        ctx.check(*gate_table, at::kByte, {tbl_bytes}, 8);
+    ctx.check(up_table, at::kByte, {tbl_bytes}, 8);
+    ctx.check(down_table, at::kByte, {tbl_bytes}, 8);
+    ctx.check(out_accum, at::kFloat, {bsz, h_out}, 16);
+    const __half* gate_w_ptr = nullptr;
+    if (shared_gate_w.has_value() && shared_gate_w->numel() > 0)
+    {
+        TORCH_CHECK(shared_gate_w->device() == ctx.device && shared_gate_w->is_contiguous() &&
+                        shared_gate_w->scalar_type() == at::kHalf && shared_gate_w->numel() == k_in,
+                    "Expected contiguous half shared_gate_w of K_in elements");
+        gate_w_ptr = (const __half*)shared_gate_w->data_ptr();
+    }
+
+    auto in = ctx.input(x, sign_in_gu);
+    const u32* sgn_down = ctx.signs(sign_in_down, interm);
+    auto& sc = moe_scratch(ctx.device.index());
+    auto opt = x.options();
+    Planes x_gu = sc.ensure_gu(opt, bsz, k_in);
+    Planes x_d = sc.ensure_down(opt, bsz, interm, gated);
+    sc.ensure_out(opt, bsz, h_out);
+    int64_t* sel_ptr = sc.ensure_sel_zeros(opt, bsz);
+
+    // 1. Rotate + quantize x once.
+    quant_blocks<<<fitq2_pad_grid((x.numel() + 1023) / 1024, 8), 256, 0, ctx.stream>>>(in, x_gu);
+
+    // 2. Gate + up WMMA (high split_k for full R9700 occupancy on small shared MLP).
+    const u32 n_blocks_i = interm / 128;
+    const u32 nb_in = k_in / 128;
+    const u32 gu_out_blocks = (gated ? 2u : 1u) * (u32)bsz * n_blocks_i;
+    u32 sk_gu = 1;
+    while (sk_gu * gu_out_blocks < 256 && sk_gu * 2 <= nb_in && nb_in % (sk_gu * 2) == 0)
+        sk_gu *= 2;
+    if (sk_gu > 1)
+        sc.ensure_merge(opt, gu_out_blocks, sk_gu);
+    const auto* gate_ptr = gated ? (const Fitq2ExpertDesc*)gate_table->data_ptr() : nullptr;
+    const auto* up_ptr = (const Fitq2ExpertDesc*)up_table.data_ptr();
+    const auto* down_ptr = (const Fitq2ExpertDesc*)down_table.data_ptr();
+    if (gated)
+    {
+        fitq2_moe_decode_wmma_kernel<true, true><<<fitq2_pad_grid(gu_out_blocks * sk_gu, 8), 256, 0, ctx.stream>>>(
+            gate_ptr, up_ptr, nullptr, nullptr, sel_ptr, nullptr, false, nullptr, x_gu, sc.g_buf.data_ptr(),
+            sc.u_buf.data_ptr(), sk_gu > 1 ? sc.parts.data_ptr<float>() : nullptr,
+            sk_gu > 1 ? sc.counts.data_ptr<int>() : nullptr, bsz, bsz, 1, 1, n_blocks_i, nb_in, sk_gu);
+    }
+    else
+    {
+        fitq2_moe_decode_wmma_kernel<false, true><<<fitq2_pad_grid(gu_out_blocks * sk_gu, 8), 256, 0, ctx.stream>>>(
+            up_ptr, nullptr, nullptr, nullptr, sel_ptr, nullptr, false, nullptr, x_gu, sc.u_buf.data_ptr(), nullptr,
+            sk_gu > 1 ? sc.parts.data_ptr<float>() : nullptr, sk_gu > 1 ? sc.counts.data_ptr<int>() : nullptr, bsz,
+            bsz, 1, 1, n_blocks_i, nb_in, sk_gu);
+    }
+
+    // 3. Fused activation + input Hadamard + quantization.
+    const u32 act_waves = (u32)bsz * n_blocks_i;
+    fitq2_act_rot_quant_kernel<<<fitq2_pad_grid((act_waves + 7) / 8, 8), 256, 0, ctx.stream>>>(
+        (const __half*)sc.g_buf.data_ptr(), (const __half*)sc.u_buf.data_ptr(), sgn_down, nullptr, false, 1, 1, x_d,
+        bsz, interm, act_type, act_limit, gated);
+
+    // 4. Down WMMA into sc.out_slots (unweighted).
+    const u32 n_blocks_h = h_out / 128;
+    const u32 nb_d = interm / 128;
+    const u32 dn_out_blocks = (u32)bsz * n_blocks_h;
+    u32 sk_dn = 1;
+    while (sk_dn * dn_out_blocks < 128 && sk_dn * 2 <= nb_d && nb_d % (sk_dn * 2) == 0)
+        sk_dn *= 2;
+    if (sk_dn > 1)
+        sc.ensure_merge(opt, dn_out_blocks, sk_dn);
+    fitq2_moe_decode_wmma_kernel<false, false><<<fitq2_pad_grid(dn_out_blocks * sk_dn, 8), 256, 0, ctx.stream>>>(
+        down_ptr, nullptr, nullptr, nullptr, sel_ptr, nullptr, false, nullptr, x_d, sc.out_slots.data_ptr(), nullptr,
+        sk_dn > 1 ? sc.parts.data_ptr<float>() : nullptr, sk_dn > 1 ? sc.counts.data_ptr<int>() : nullptr, bsz, bsz, 1,
+        1, n_blocks_h, nb_d, sk_dn);
+
+    // 5. Sigmoid-gated residual accumulate directly into out_accum.
+    fitq2_add_sigmoid_gate_kernel<<<bsz, 256, 0, ctx.stream>>>(
+        sc.out_slots.data_ptr<float>(), x.data_ptr(), x.scalar_type() == at::kHalf, gate_w_ptr,
+        out_accum.data_ptr<float>(), bsz, k_in, h_out);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+Fitq2GemvPlan::Fitq2GemvPlan(const Tensors& src, const Tensors& scales, const Tensors& signs, Tensor sign_in,
+                             const std::vector<int>& codes, const std::vector<float>& units,
+                             const std::vector<bool>& split, const std::vector<bool>& out_is_fp32)
+{
+    static_assert(sizeof(Grp) <= 80, "Fitq2GemvPlan grp_storage too small");
+    size_t size = src.size();
+    TORCH_CHECK(size >= 1 && size <= 16 && scales.size() == size && signs.size() == size && codes.size() == size &&
+                    units.size() == size && split.size() == size && out_is_fp32.size() == size,
+                "Expected 1..16 matching FitQ2 matrix descriptors");
+    Context ctx(src[0]);
+    device_index = ctx.device.index();
+    num_matrices = (int)size;
+    Weights w0(ctx, src[0], codes[0]);
+    k = (int)w0.tk * 16;
+    TORCH_CHECK(k > 0 && k % 128 == 0, "Expected K divisible by 128");
+    nb = k / 128;
+    sign_in_ptr = ctx.signs(sign_in, k);
+    keep_refs.push_back(sign_in);
+
+    Grp* grps = reinterpret_cast<Grp*>(grp_storage);
+    memset(grp_storage, 0, sizeof(grp_storage));
+    double cost[16], total = 0;
+    out_features.resize(size);
+    out_fp32 = out_is_fp32;
+    for (size_t j = 0; j < size; j++)
+    {
+        Weights w(ctx, src[j], codes[j]);
+        TORCH_CHECK(w.tn % 8 == 0 && (int)w.tk * 16 == k, "Expected N divisible by 128 and shared K");
+        int n = (int)w.tn * 16;
+        out_features[j] = n;
+        ctx.check(scales[j], at::kFloat, {n});
+        TORCH_CHECK(std::isfinite(units[j]) && units[j] > 0 && (w.index != 15 || units[j] == 1),
+                    "Invalid FitQ2 unit");
+        auto& g = grps[j];
+        g.src = w.src;
+        g.scale = scales[j].data_ptr<float>();
+        g.signs = ctx.signs(signs[j], n);
+        g.out = nullptr;
+        g.unit = units[j];
+        g.centre = w.code.centre;
+        g.code = w.index;
+        g.blocks = n / 128;
+        g.split = split[j];
+        g.half = !out_is_fp32[j];
+        cost[j] = double(g.blocks) * nb * (w.index == 15 ? 64 : std::max(w.code.words(), 14));
+        total += cost[j];
+        keep_refs.push_back(src[j]);
+        keep_refs.push_back(scales[j]);
+        keep_refs.push_back(signs[j]);
+    }
+    const int target = k >= 16384 ? 384 : (total <= 2048 ? 128 : 256);
+    u32 sl = 0, grp_sum = 0;
+    for (size_t j = 0; j < size; j++)
+    {
+        auto& g = grps[j];
+        double want = target * cost[j] / total;
+        u32 ng = std::max(1L, std::lround(want));
+        if (ng >= g.blocks)
+        {
+            u32 snapped = std::lround(double(ng) / g.blocks) * g.blocks;
+            if (std::abs(snapped / want - 1) < 0.3)
+                ng = snapped;
+        }
+        else if (want * 2 >= g.blocks)
+        {
+            for (u32 d = 0; d <= ng * 3 / 10; d++)
+            {
+                if (g.blocks % (ng + d) == 0) { ng += d; break; }
+                if (g.blocks % (ng - d) == 0) { ng -= d; break; }
+            }
+        }
+        g.groups = std::min(ng, g.blocks * (u32)nb);
+        g.first = grp_sum;
+        grp_sum += g.groups;
+        g.base = sl;
+        sl += g.blocks + g.groups;
+    }
+    groups = (int)grp_sum;
+    slots = (int)sl;
+}
+
+void Fitq2GemvPlan::run_into(Tensor x, const Tensors& y_list)
+{
+    TORCH_CHECK(x.dim() == 2 && x.size(0) >= 1 && x.size(0) <= 64 && x.size(1) == k && x.is_contiguous() &&
+                    x.device().is_cuda() && x.device().index() == device_index &&
+                    (x.scalar_type() == at::kHalf || x.scalar_type() == at::kFloat),
+                "Fitq2GemvPlan: invalid input x");
+    TORCH_CHECK((int)y_list.size() == num_matrices, "Fitq2GemvPlan: output count mismatch");
+    const c10::cuda::CUDAGuard guard(x.device());
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    const int m = (int)x.size(0);
+    auto& sc = moe_scratch(device_index);
+    auto opt = x.options();
+    Planes planes_x = sc.ensure_gu(opt, m, k);
+    sc.ensure_gemv(opt, slots, m);
+
+    Input in{x.data_ptr(), (const u32*)sign_in_ptr, (u32)m, (u32)k, x.scalar_type() == at::kHalf};
+    quant_blocks<<<fitq2_pad_grid((x.numel() + 1023) / 1024, 8), 256, 0, stream>>>(in, planes_x);
+
+    Batch batch{};
+    memcpy(batch.matrices, grp_storage, num_matrices * sizeof(Grp));
+    for (int j = 0; j < num_matrices; j++)
+    {
+        TORCH_CHECK(y_list[j].is_contiguous() && y_list[j].device().index() == device_index &&
+                        y_list[j].dim() == 2 && y_list[j].size(0) == m && y_list[j].size(1) == out_features[j] &&
+                        y_list[j].scalar_type() == (out_fp32[j] ? at::kFloat : at::kHalf),
+                    "Fitq2GemvPlan: output tensor mismatch");
+        batch.matrices[j].out = y_list[j].data_ptr();
+    }
+    batch.x = planes_x;
+    batch.rows = m;
+    batch.nb = nb;
+    batch.groups = groups;
+    batch.parts = sc.gemv_parts.data_ptr<float>();
+    batch.counts = sc.gemv_counts.data_ptr<int>();
+
+    auto launch = [&](auto bucket)
+    {
+        fitq2_gemv_kernel<decltype(bucket)::value>
+            <<<fitq2_pad_grid(batch.groups, 8), 256, 0, stream>>>(batch, Codes{});
+    };
+    if (m <= 16)
+        launch(std::integral_constant<int, 1>{});
+    else if (m <= 32)
+        launch(std::integral_constant<int, 2>{});
+    else if (m <= 48)
+        launch(std::integral_constant<int, 3>{});
+    else
+        launch(std::integral_constant<int, 4>{});
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+Tensors Fitq2GemvPlan::run(Tensor x)
+{
+    TORCH_CHECK(x.dim() == 2 && x.size(0) >= 1 && x.size(0) <= 64, "Fitq2GemvPlan: expected x [1..64, K]");
+    const int m = (int)x.size(0);
+    auto opt = x.options();
+    Tensors outs;
+    outs.reserve(num_matrices);
+    for (int j = 0; j < num_matrices; j++)
+        outs.push_back(at::empty({m, out_features[j]}, opt.dtype(out_fp32[j] ? at::kFloat : at::kHalf)));
+    run_into(x, outs);
+    return outs;
 }
 } // namespace fitq2

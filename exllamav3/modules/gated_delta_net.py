@@ -880,6 +880,8 @@ class GatedDeltaNet(Module):
         self.ba_weight_t = None
         self.ba_bias = None
         self.ba_weight_filled = False
+        self._fitq2_ba_wt = None
+        self._fitq2_ba_bias = None
 
         self.recurrent_layers = []
         self.tp_recurrent_lookup = {}
@@ -1228,6 +1230,8 @@ class GatedDeltaNet(Module):
         self.ba_weight_t = None
         self.ba_bias = None
         self.ba_weight_filled = False
+        self._fitq2_ba_wt = None
+        self._fitq2_ba_bias = None
         self.multi_qkvz = None
         self.prealloc_qkvz_carrier = None
         self.a_log = None
@@ -1644,6 +1648,10 @@ class GatedDeltaNet(Module):
             staged_conv, beta, g = stage(bsz, seqlen)
             if self.kda:
                 g = g.view(bsz, seqlen, self.num_v_heads, self.k_head_dim)
+        elif bsz * seqlen <= 32 and not self.kda and self.num_householder == 1:
+            staged_conv = None
+            beta = g_tensor_cache.get(self.device, (bsz, seqlen, self.num_v_heads), torch.bfloat16, "s_beta")
+            g = g_tensor_cache.get(self.device, (bsz, seqlen, self.num_v_heads), torch.float, "s_g")
         else:
             staged_conv = None
             beta = torch.empty((bsz, seqlen, self.num_v_heads), dtype = torch.bfloat16, device = self.device)
@@ -1765,11 +1773,44 @@ class GatedDeltaNet(Module):
                 qkv = self.qkv_proj.forward(x, params, out_dtype = _proj_dtype)
                 z = self.z_proj.forward(x, params)   # fp32: the gated norm takes a bf16 or fp32 gate
             z = z.view(bsz, seqlen, self.num_v_heads, self.v_head_dim)
-            b = self.b_proj.forward(x, params)
-            a = self.a_proj.forward(x, params)
+            if (
+                bsz * seqlen <= 32 and
+                "capture" not in params and "capture_sens" not in params and
+                not (params.get("use_lora", True) and has_runtime_lora(self.b_proj, self.a_proj)) and
+                self.b_proj.quant_type == "fp16" and self.a_proj.quant_type == "fp16" and
+                self.b_proj.inner is not None and self.a_proj.inner is not None and
+                self.b_proj.inner.weight.dtype == torch.half and self.a_proj.inner.weight.dtype == torch.half
+            ):
+                if self._fitq2_ba_wt is None:
+                    self._fitq2_ba_wt = torch.cat([
+                        self.b_proj.inner.get_weight_tensor(),
+                        self.a_proj.inner.get_weight_tensor(),
+                    ], dim = -1).T.contiguous()
+                    bb = self.b_proj.inner.get_bias_tensor()
+                    ab = self.a_proj.inner.get_bias_tensor()
+                    if bb is not None or ab is not None:
+                        nv = self.num_v_heads
+                        if bb is None:
+                            bb = torch.zeros(nv, dtype = torch.half, device = self.device)
+                        if ab is None:
+                            ab = torch.zeros(nv, dtype = torch.half, device = self.device)
+                        self._fitq2_ba_bias = torch.cat([bb, ab]).contiguous()
+                nv = self.num_v_heads
+                ba = g_tensor_cache.get(self.device, (bsz, seqlen, 2 * nv), torch.float, "s_ba")
+                xh = x if x.dtype == torch.half else x.half()
+                if not xh.is_contiguous():
+                    xh = xh.contiguous()
+                ext.gdn_ba_gemv(xh, self._fitq2_ba_wt, self._fitq2_ba_bias, ba)
+                b = ba[:, :, :nv] if bsz * seqlen == 1 else ba[:, :, :nv].contiguous()
+                a = ba[:, :, nv:] if bsz * seqlen == 1 else ba[:, :, nv:].contiguous()
+            else:
+                b = self.b_proj.forward(x, params)
+                a = self.a_proj.forward(x, params)
 
             if _conv_token_major and bsz * seqlen > 32:
                 mixed_qkv, conv_token_major = qkv, True   # the decode kernel wants channel-major bf16
+            elif seqlen == 1:
+                mixed_qkv = qkv.to(torch.bfloat16).view(bsz, self.fdim_qkv, 1)
             else:
                 mixed_qkv = qkv.transpose(1, 2).to(torch.bfloat16).contiguous()
             del qkv

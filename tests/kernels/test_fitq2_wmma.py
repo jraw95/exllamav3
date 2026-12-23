@@ -244,3 +244,196 @@ def test_high_plane_layout(device):
     assert not q[len(x):].any()
     assert torch.equal(cs, q[:len(x)].sum(-1))
     assert torch.all((q[:len(x)] * sx[:, None] - x).abs() <= 0.51 * sx[:, None])
+
+
+def test_gemv_plan_parity(device):
+    k = 512
+    shared = words(device, (k // 32,))
+    mats = [
+        matrix(device, "fq6", 384, k, shared),
+        matrix(device, "fq4p5", 256, k, shared),
+        matrix(device, "fq3p5", 512, k, shared),
+    ]
+    dtypes = [torch.half, torch.float32, torch.half]
+    x = torch.randn(4, k, device=device, dtype=torch.half)
+    # Run via forward_fitq2_batch (uses Fitq2GemvPlan) and compare against explicit fitq2_gemv_wmma.
+    plan_outs = forward_fitq2_batch(mats, x, out_dtypes=dtypes)
+    hi, lo, q8 = [torch.empty_like(x, dtype=d) for d in (torch.int8, torch.uint8, torch.int8)]
+    sx, cb16, cb8 = x.new_empty((3, 4, k // 128), dtype=torch.float32)
+    ext.fitq2_rot_quant_decode(x, shared, hi, lo, q8, sx, cb16, cb8)
+    direct_outs = [x.new_empty((4, m.out_features), dtype=dt) for m, dt in zip(mats, dtypes)]
+    ext.fitq2_gemv_wmma(
+        [m.streams_or_q for m in mats], [m.s_row for m in mats], [m.out_signs for m in mats],
+        [m.code.code_id for m in mats], [m.unit for m in mats], hi, lo, q8, sx, cb16, cb8, direct_outs,
+        [m.code.bits >= 5.0 for m in mats], None, None,
+    )
+    for py_o, dir_o in zip(plan_outs, direct_outs):
+        assert torch.equal(py_o, dir_o)
+
+
+def _build_tbl(linears, k, n, thresh=5.0):
+    return ext.fitq2_build_expert_table(
+        [m.streams_or_q for m in linears], [m.s_row for m in linears], [m.out_signs for m in linears],
+        [m.code.code_id for m in linears], [m.unit for m in linears], [m.code.bits >= thresh for m in linears],
+        k, n,
+    )
+
+
+def _act_ref(g, u, act_type):
+    if act_type == 0:
+        return torch.nn.functional.silu(g.float()) * u.float()
+    if act_type == 1:
+        return torch.nn.functional.gelu(g.float(), approximate="tanh") * u.float()
+    return torch.square(torch.relu(g.float())) * u.float()
+
+
+@pytest.mark.parametrize("bsz,act_type,gated", [(1, 0, True), (4, 1, True), (16, 2, True), (3, 0, False)])
+def test_moe_decode_parity(device, bsz, act_type, gated):
+    e_cnt, top_k, k_in, interm = 8, 4, 512, 256
+    sgn_gu = words(device, (k_in // 32,))
+    sgn_dn = words(device, (interm // 32,))
+    gates = [matrix(device, "fq3p5", interm, k_in, sgn_gu) for _ in range(e_cnt)] if gated else []
+    ups = [matrix(device, "fq3p5", interm, k_in, sgn_gu) for _ in range(e_cnt)]
+    downs = [matrix(device, "fq4p5", k_in, interm, sgn_dn) for _ in range(e_cnt)]
+    g_tbl = _build_tbl(gates, k_in, interm, 4.0) if gated else None
+    u_tbl = _build_tbl(ups, k_in, interm, 4.0)
+    d_tbl = _build_tbl(downs, interm, k_in, 4.0)
+
+    x = torch.randn(bsz, k_in, device=device, dtype=torch.half)
+    sel = torch.stack([torch.randperm(e_cnt, device=device)[:top_k] for _ in range(bsz)]).long()
+    rw = torch.softmax(torch.randn(bsz, top_k, device=device), dim=-1).half()
+    out = torch.empty((bsz, k_in), dtype=torch.float32, device=device)
+    ext.fitq2_moe_decode(x, sel, rw, g_tbl, u_tbl, d_tbl, sgn_gu, sgn_dn, out,
+                         e_cnt, k_in, interm, k_in, act_type, 0.0)
+
+    ref = torch.zeros((bsz, k_in), dtype=torch.float64, device=device)
+    for b in range(bsz):
+        xb = x[b:b + 1]
+        for j in range(top_k):
+            e = int(sel[b, j].item())
+            u = reference(ups[e], xb)
+            if gated:
+                g = reference(gates[e], xb)
+                a = _act_ref(g, u, act_type).half()
+            else:
+                a = torch.nn.functional.silu(u.float()).half()
+            d = reference(downs[e], a)
+            ref[b] += d[0] * rw[b, j].double()
+    assert relative(out, ref) < 1.5e-2
+
+
+def test_moe_prefill_parity(device):
+    e_cnt, top_k, m, k_in, interm = 6, 3, 129, 512, 256
+    sgn_gu = words(device, (k_in // 32,))
+    sgn_dn = words(device, (interm // 32,))
+    gates = [matrix(device, "fq3p5", interm, k_in, sgn_gu) for _ in range(e_cnt)]
+    ups = [matrix(device, "fq3p5", interm, k_in, sgn_gu) for _ in range(e_cnt)]
+    downs = [matrix(device, "fq4p5", k_in, interm, sgn_dn) for _ in range(e_cnt)]
+    g_tbl = _build_tbl(gates, k_in, interm, 4.0)
+    u_tbl = _build_tbl(ups, k_in, interm, 4.0)
+    d_tbl = _build_tbl(downs, interm, k_in, 4.0)
+
+    x = torch.randn(m, k_in, device=device, dtype=torch.half)
+    # Bias routing toward expert 0 so it exceeds 64 rows (multi-tile) and leave expert 5 empty.
+    sel = torch.randint(0, e_cnt - 1, (m, top_k), device=device, dtype=torch.long)
+    sel[:, 0] = 0
+    rw = torch.softmax(torch.randn(m, top_k, device=device), dim=-1).half()
+
+    tok_flat = torch.arange(m, device=device, dtype=torch.long).repeat_interleave(top_k)
+    exp_sorted, order = sel.reshape(-1).sort()
+    tok_sorted = tok_flat[order]
+    w_sorted = rw.reshape(-1)[order]
+    inv_order = torch.empty_like(order).scatter_(0, order, torch.arange(m * top_k, device=device))
+    bounds = torch.searchsorted(exp_sorted, torch.arange(e_cnt + 1, device=device, dtype=exp_sorted.dtype))
+
+    out = torch.empty((m, k_in), dtype=torch.float32, device=device)
+    ext.fitq2_moe_prefill(x, tok_sorted, w_sorted, inv_order, bounds,
+                          g_tbl, u_tbl, d_tbl, sgn_gu, sgn_dn, out,
+                          e_cnt, top_k, k_in, interm, k_in, 0, 0.0)
+
+    ref = torch.zeros((m, k_in), dtype=torch.float64, device=device)
+    for e in range(e_cnt):
+        mask = sel == e
+        if not mask.any():
+            continue
+        rows, picks = mask.nonzero(as_tuple=True)
+        xe = x[rows]
+        a = _act_ref(reference(gates[e], xe), reference(ups[e], xe), 0).half()
+        d = reference(downs[e], a) * rw[rows, picks].double().unsqueeze(1)
+        ref.index_add_(0, rows, d)
+    assert relative(out, ref) < 1.5e-2
+
+
+@pytest.mark.parametrize("use_gate", [False, True])
+def test_shared_mlp_decode_parity(device, use_gate):
+    bsz, k_in, interm = 4, 512, 256
+    sgn_gu = words(device, (k_in // 32,))
+    sgn_dn = words(device, (interm // 32,))
+    g = matrix(device, "fq6", interm, k_in, sgn_gu)
+    u = matrix(device, "fq6", interm, k_in, sgn_gu)
+    d = matrix(device, "fq6", k_in, interm, sgn_dn)
+    g_tbl = _build_tbl([g], k_in, interm, 5.0)
+    u_tbl = _build_tbl([u], k_in, interm, 5.0)
+    d_tbl = _build_tbl([d], interm, k_in, 5.0)
+
+    x = torch.randn(bsz, k_in, device=device, dtype=torch.half)
+    base = torch.randn(bsz, k_in, device=device, dtype=torch.float32)
+    out = base.clone()
+    gate_w = (torch.randn(k_in, 1, device=device, dtype=torch.half) / math.sqrt(k_in)) if use_gate else None
+    ext.fitq2_shared_mlp_decode(x, g_tbl, u_tbl, d_tbl, sgn_gu, sgn_dn, gate_w, out,
+                                k_in, interm, k_in, 0, 0.0)
+
+    a = _act_ref(reference(g, x), reference(u, x), 0).half()
+    y_ref = reference(d, a)
+    if use_gate:
+        scale = torch.sigmoid((x.float() @ gate_w.float())).double()
+        y_ref = y_ref * scale
+    ref = base.double() + y_ref
+    assert relative(out, ref) < 1.5e-3
+
+
+@pytest.mark.parametrize("bsz,use_gate", [(1, True), (4, True), (2, False)])
+def test_moe_decode_fused_shared_parity(device, bsz, use_gate):
+    e_cnt, top_k, k_in, interm = 8, 4, 512, 256
+    sgn_gu = words(device, (k_in // 32,))
+    sgn_dn = words(device, (interm // 32,))
+    sgn_sh_gu = words(device, (k_in // 32,))
+    sgn_sh_dn = words(device, (interm // 32,))
+    gates = [matrix(device, "fq3p5", interm, k_in, sgn_gu) for _ in range(e_cnt)]
+    ups = [matrix(device, "fq3p5", interm, k_in, sgn_gu) for _ in range(e_cnt)]
+    downs = [matrix(device, "fq4p5", k_in, interm, sgn_dn) for _ in range(e_cnt)]
+    sh_g = matrix(device, "fq6", interm, k_in, sgn_sh_gu)
+    sh_u = matrix(device, "fq6", interm, k_in, sgn_sh_gu)
+    sh_d = matrix(device, "fq6", k_in, interm, sgn_sh_dn)
+
+    g_tbl = _build_tbl(gates, k_in, interm, 4.0)
+    u_tbl = _build_tbl(ups, k_in, interm, 4.0)
+    d_tbl = _build_tbl(downs, interm, k_in, 4.0)
+    sh_g_tbl = _build_tbl([sh_g], k_in, interm, 5.0)
+    sh_u_tbl = _build_tbl([sh_u], k_in, interm, 5.0)
+    sh_d_tbl = _build_tbl([sh_d], interm, k_in, 5.0)
+
+    x = torch.randn(bsz, k_in, device=device, dtype=torch.half)
+    sel = torch.stack([torch.randperm(e_cnt, device=device)[:top_k] for _ in range(bsz)]).long()
+    rw = torch.softmax(torch.randn(bsz, top_k, device=device), dim=-1).half()
+    gate_w = (torch.randn(k_in, 1, device=device, dtype=torch.half) / math.sqrt(k_in)) if use_gate else None
+    out = torch.empty((bsz, k_in), dtype=torch.float32, device=device)
+    ext.fitq2_moe_decode(
+        x, sel, rw, g_tbl, u_tbl, d_tbl, sgn_gu, sgn_dn, out,
+        e_cnt, k_in, interm, k_in, 0, 0.0,
+        sh_g_tbl, sh_u_tbl, sh_d_tbl, sgn_sh_gu, sgn_sh_dn, gate_w,
+    )
+
+    ref = torch.zeros((bsz, k_in), dtype=torch.float64, device=device)
+    for b in range(bsz):
+        xb = x[b:b + 1]
+        for j in range(top_k):
+            e = int(sel[b, j].item())
+            a = _act_ref(reference(gates[e], xb), reference(ups[e], xb), 0).half()
+            ref[b] += reference(downs[e], a)[0] * rw[b, j].double()
+        sa = _act_ref(reference(sh_g, xb), reference(sh_u, xb), 0).half()
+        sd = reference(sh_d, sa)[0]
+        if use_gate:
+            sd = sd * torch.sigmoid((xb.float() @ gate_w.float())).double()[0, 0]
+        ref[b] += sd
+    assert relative(out, ref) < 1.5e-2
