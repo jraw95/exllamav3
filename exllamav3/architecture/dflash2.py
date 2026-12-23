@@ -11,7 +11,7 @@ from ..modules.arch_specific.dflash import DFlashInputLayer
 from ..modules.arch_specific.dflash2 import DFlash2Block, DFlash2DynConv, DFlash2Selector
 from ..modules.attn import prepare_for_attn
 from ..cache.recurrent_util import prepare_for_recurrence
-from .dflash import DFlashConfig, dflash_update_kv_from_target
+from .dflash import DFlashConfig, dflash_project_target_hidden, dflash_update_kv_from_target
 from ..util.tensor import get_for_device
 from ..util.device_copy import to_device
 
@@ -321,14 +321,23 @@ class DFlash2Model(Model):
         self.input_layer.attached_model = weakref.ref(target)
 
 
+    def project_target_hidden(
+        self,
+        target_hidden: list,
+        max_length: int | None = None,
+    ) -> torch.Tensor:
+        return dflash_project_target_hidden(self, target_hidden, max_length = max_length)
+
+
     def update_kv_from_target(
         self,
         target_hidden: list,
         cache: Cache,
         params: dict,
         lengths: list[int] = None,
+        projected_hidden: torch.Tensor | None = None,
     ):
-        dflash_update_kv_from_target(self, target_hidden, cache, params, lengths)
+        dflash_update_kv_from_target(self, target_hidden, cache, params, lengths, projected_hidden = projected_hidden)
 
 
     def sample_from_state(

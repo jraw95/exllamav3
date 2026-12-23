@@ -24,7 +24,8 @@ from .job import Job
 from .pagetable import prev_ids
 from .filter import Filter
 from concurrent.futures import ThreadPoolExecutor
-from .sampler import Sampler
+from .sampler import Sampler, ArgmaxSampler, CustomSampler, SS_Argmax
+from .sampler.custom import SS_Fused
 from .visualizer import CacheVisualizer
 import time
 from ..util.device_copy import to_device
@@ -36,6 +37,48 @@ from ..util import profile_opt
 # Test hook: True forces the per-position serial speculative-window readback instead of the batched
 # (launch-all-samplers, one pinned stage, one synchronize) path
 _NO_BATCH_READBACK = False
+
+# Kill switch for single-launch batched greedy argmax over speculative windows (EXL3_NO_BATCH_GREEDY=1 disables)
+_NO_BATCH_GREEDY = os.environ.get("EXL3_NO_BATCH_GREEDY", "0") not in ("0", "")
+
+# Kill switch for overlapping DFlash tap projection ahead of verify-pass sync (EXL3_NO_OVERLAP_DFLASH_KV=1 disables)
+_NO_OVERLAP_DFLASH_KV = os.environ.get("EXL3_NO_OVERLAP_DFLASH_KV", "0") not in ("0", "")
+
+
+def _is_plain_greedy_sampler(sampler) -> bool:
+    """True iff `sampler` is an unmodified greedy/argmax sampler with no penalties, biases, or filters."""
+    if not isinstance(sampler, CustomSampler):
+        return False
+    if type(sampler).forward is not CustomSampler.forward:
+        return False
+    if isinstance(sampler, ArgmaxSampler):
+        steps = getattr(sampler, "steps", None)
+        if not steps:
+            return True
+    steps = getattr(sampler, "steps", None)
+    if not steps or len(steps) != 1:
+        return False
+    step = steps[0]
+    if type(step) is SS_Argmax:
+        return True
+    if type(step) is SS_Fused and step.mode == SS_Fused.MODE_GREEDY:
+        return True
+    return False
+
+
+def _can_batch_greedy(job) -> bool:
+    """True iff `job` can replace W per-position receive_logits calls with one batched argmax."""
+    if _NO_BATCH_GREEDY or os.environ.get("EXL3_NO_BATCH_GREEDY", "0") not in ("0", ""):
+        return False
+    if not _is_plain_greedy_sampler(job.sampler):
+        return False
+    if getattr(job, "device_logit_mask", None) is not None:
+        return False
+    if getattr(job, "return_probs", False) or getattr(job, "return_top_tokens", 0) > 0:
+        return False
+    if getattr(job, "return_logits", False):
+        return False
+    return True
 
 # Hot CPU MoE polling through plain (non-speculative) decode, see iterate(); EXL3_MOE_CPU_DECODE_HOT=0 disables
 _DECODE_HOT = os.environ.get("EXL3_MOE_CPU_DECODE_HOT", "1") != "0"
@@ -1910,7 +1953,41 @@ class Generator:
         params["dev_cache"] = dev_cache
 
 
-    def _sync_verify_pass(self, device):
+    def _maybe_overlap_dflash_projection(self, p_export_states, device):
+        """
+        Launch DFlash's position-independent tap projection (concat + fc + hidden_norm) ahead of
+        _sync_verify_pass so it executes on the GPU while the host runs the accept walk. On CUDA,
+        an event recorded immediately before the projection lets _sync_verify_pass wait only for
+        the sampled-token readback, overlapping the projection with CPU host bookkeeping on the
+        same stream. Returns (projected_hidden, ready_event).
+        """
+        if (
+            _NO_OVERLAP_DFLASH_KV
+            or os.environ.get("EXL3_NO_OVERLAP_DFLASH_KV", "0") not in ("0", "")
+            or not getattr(self, "dflash_draft", False)
+            or not p_export_states
+            or self.draft_model is None
+        ):
+            return None, None
+        proj_fn = getattr(self.draft_model, "project_target_hidden", None)
+        if proj_fn is None:
+            return None, None
+        input_layer = getattr(self.draft_model, "input_layer", None)
+        draft_dev = getattr(input_layer, "device", None)
+        ready_event = None
+        if device.type == "cuda":
+            if draft_dev is not None and draft_dev != device:
+                return None, None
+            ready_event = getattr(self, "_verify_ready_event", None)
+            if ready_event is None:
+                ready_event = torch.cuda.Event()
+                self._verify_ready_event = ready_event
+            ready_event.record(torch.cuda.current_stream(device))
+        projected = proj_fn(p_export_states)
+        return projected, ready_event
+
+
+    def _sync_verify_pass(self, device, ready_event = None):
         """Wait for the queued pass's sampled tokens. Ahead of the wait, while the GPU still runs the pass: the CPU MoE
         workers' hot polling moves from the main model to the MTP head, and the promote-on-miss decide runs (its
         transfers queue on the promotion stream, so only the compute stream is waited on)"""
@@ -1923,7 +2000,10 @@ class Generator:
         if handoff_hot:
             set_moe_cpu_hot(config, text = False, draft = False)
         promote_tick(config.infer_params)
-        torch.cuda.current_stream(device).synchronize()
+        if ready_event is not None:
+            ready_event.synchronize()
+        else:
+            torch.cuda.current_stream(device).synchronize()
         if handoff_hot:
             set_moe_cpu_hot(config, text = False, draft = True)
 
@@ -2094,6 +2174,7 @@ class Generator:
         requeuing_jobs = []
         accepted_lengths = []
         rewound_jobs = set()
+        preprojected_dflash = None
         j = 0
 
         # Reject the trailing draft positions after the last accepted token at index i: count them, roll back the
@@ -2145,7 +2226,13 @@ class Generator:
                     sampled = (pinned[k:k + 1],) + sampled[1:]
                 launched.append((job, token_logits, sampled))
             if launched:
-                self._sync_verify_pass(batch_logits.device)
+                preprojected_dflash, verify_event = self._maybe_overlap_dflash_projection(
+                    p_export_states, batch_logits.device
+                )
+                if verify_event is not None:
+                    self._sync_verify_pass(batch_logits.device, verify_event)
+                else:
+                    self._sync_verify_pass(batch_logits.device)
                 # The sampled tokens are the next forward's inputs
                 self.model.prefetch_tokens([t for _, _, s in launched for t in s[0].view(-1).tolist()])
 
@@ -2183,6 +2270,7 @@ class Generator:
             # per-job synchronize would drain the GPU sixty times a round at large batch sizes, with the host's
             # bookkeeping for each job falling into the drained gap
             staged_jobs = {}
+            greedy_rows = []
             pinned_w = getattr(self, "draft_sample_pinned", None)
             if pinned_w is None or pinned_w.shape[0] < batch_size or pinned_w.shape[1] < W:
                 pinned_w = torch.empty((max(batch_size, 32), max(W, 8)), dtype = torch.long, pin_memory = True)
@@ -2205,6 +2293,16 @@ class Generator:
                     continue
                 job_logits = batch_logits[a:b, :, :]
                 rng_state = job.rng.getstate()
+                if _can_batch_greedy(job):
+                    # Preserve first-token finite/NaN check from Job.receive_logits
+                    if job.new_tokens < 1 and not bool(torch.isfinite(job_logits[:, :W, :]).all()):
+                        for i in range(W):
+                            job.receive_logits(job_logits[:, i:i + 1, :])
+                    # Advance RNG by W draws to match W calls to receive_logits (rewound below if < W used)
+                    for _ in range(W):
+                        job.rng.randint(0, (1 << 32) - 1)
+                    greedy_rows.append((r, a, job, rng_state))
+                    continue
                 staged = []
                 for i in range(W):
                     sampled = job.receive_logits(job_logits[:, i:i + 1, :])
@@ -2214,8 +2312,45 @@ class Generator:
                         sampled = (pinned_w[r:r + 1, i:i + 1],) + sampled[1:]
                     staged.append((sampled, False))
                 staged_jobs[id(job)] = (staged, rng_state)
+
+            if greedy_rows:
+                tok = getattr(self, "tokenizer", None)
+                vocab_dim = batch_logits.shape[-1]
+                vlim = min(vocab_dim, tok.actual_vocab_size) if tok is not None else vocab_dim
+                all_contiguous = (
+                    len(greedy_rows) == batch_size
+                    and all(r == idx and a == idx for idx, (r, a, _, _) in enumerate(greedy_rows))
+                )
+                if all_contiguous:
+                    arg_ids = torch.argmax(batch_logits[:batch_size, :W, :vlim], dim = -1)
+                    if arg_ids.is_cuda:
+                        pinned_w[:batch_size, :W].copy_(arg_ids, non_blocking = True)
+                        tok_buf = pinned_w[:batch_size, :W]
+                    else:
+                        tok_buf = arg_ids
+                    for r, _, job, rng_state in greedy_rows:
+                        staged = [((tok_buf[r:r + 1, i:i + 1], None, None, None), False) for i in range(W)]
+                        staged_jobs[id(job)] = (staged, rng_state)
+                else:
+                    for r, a, job, rng_state in greedy_rows:
+                        arg_ids = torch.argmax(batch_logits[a:a + 1, :W, :vlim], dim = -1)
+                        if arg_ids.is_cuda:
+                            pinned_w[r:r + 1, :W].copy_(arg_ids, non_blocking = True)
+                            tok_buf = pinned_w[r:r + 1, :W]
+                        else:
+                            tok_buf = arg_ids
+                        staged = [((tok_buf[:, i:i + 1], None, None, None), False) for i in range(W)]
+                        staged_jobs[id(job)] = (staged, rng_state)
+
+            # Overlap DFlash fixed-width tap projection ahead of host sync (runs on GPU during accept walk)
+            preprojected_dflash, verify_event = self._maybe_overlap_dflash_projection(
+                p_export_states, batch_logits.device
+            )
             # Also with nothing staged: the serial walk below waits for this pass anyway
-            self._sync_verify_pass(batch_logits.device)
+            if verify_event is not None:
+                self._sync_verify_pass(batch_logits.device, verify_event)
+            else:
+                self._sync_verify_pass(batch_logits.device)
             for idx, (job, a, b) in enumerate(zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:])):
                 if a == b: continue
                 job_logits = batch_logits[a:b, :, :]
@@ -2445,12 +2580,15 @@ class Generator:
                 update_params["recurrent_states"] = [job.recurrent_state.draft for job in drafting]
                 lengths = [0 if id(job) in rewound_jobs or job.recurrent_state is None else n
                            for job, n in zip(drafting, accepted_lengths)]
-            self.draft_model.update_kv_from_target(
+            update_kwargs = dict(
                 target_hidden = p_export_states,
                 cache = self.draft_cache,
                 lengths = lengths,
                 params = update_params,
             )
+            if preprojected_dflash is not None:
+                update_kwargs["projected_hidden"] = preprojected_dflash
+            self.draft_model.update_kv_from_target(**update_kwargs)
 
         # Accept new target_hidden if MTP. MTP draft models can update their cache from target-model hidden
         # states for the tokens accepted above, keeping draft and target cache layouts aligned.
