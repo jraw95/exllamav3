@@ -7,7 +7,7 @@ import torch
 import numpy as np
 from ..model.config import Config
 from . import Module
-from .quant import LinearFP16, LinearFP16Packed, PackedSegment, packed_fmt, LinearEXL3
+from .quant import LinearFP16, LinearFP16Packed, PackedSegment, packed_fmt, LinearEXL3, LinearFITQ2
 from .quant.exl3_lib.hessian_packed import accumulate_, packed_numel
 from .quant.exl3_lib import quantize_exl3, quantize_exl3_batch
 from .quant.exl3_lib.quantize import codebook_mcg_mult, codebook_mul1_mult
@@ -664,6 +664,60 @@ class Linear(Module):
         return True
 
 
+    def is_fitq2_storage(self, key: str):
+        if self.config is None or not hasattr(self.config.stc, "get_fitq2_record"):
+            return False
+        return self.config.stc.get_fitq2_record(key) is not None
+
+    def load_fitq2(self, key: str) -> bool:
+        if self.config is None or not hasattr(self.config.stc, "get_fitq2_record"):
+            return False
+        stc = self.config.stc
+        rec = stc.get_fitq2_record(key)
+        if rec is None:
+            return False
+        if self.is_sliced:
+            raise NotImplementedError(f"{self.key}: sliced FitQ 2.0 loading is not supported")
+        if rec.shape != (self.out_features, self.in_features):
+            raise ValueError(
+                f"{self.key}: FitQ 2.0 shape {rec.shape} does not match expected "
+                f"({self.out_features}, {self.in_features})"
+            )
+        self.used_alt_key = key == self.alt_key
+        if rec.kind == "packed":
+            streams_or_q = stc.get_tensor(rec.parts["streams"], self.device)
+            code = rec.code
+            unit = rec.unit
+        else:
+            streams_or_q = stc.get_tensor(rec.parts["u8"], self.device)
+            code = "plain8"
+            unit = None
+        s_row_key = rec.parts["s_row"]
+        s_row_meta = stc.get_tensor_meta(s_row_key, optional = True)
+        # Keep FP32 s_row on the deferred zero-copy path; convert non-FP32 s_row eagerly.
+        s_row_no_defer = s_row_meta is None or s_row_meta[s_row_key]["dtype"] != str(torch.float32)
+        s_row = stc.get_tensor(s_row_key, self.device, no_defer = s_row_no_defer)
+        sign_in = stc.get_fitq2_sign_in(rec.sign_in, self.device) if rec.sign_in is not None else None
+        out_signs = stc.get_tensor(rec.parts["out_signs"], self.device) if rec.rot_out > 1 else None
+        bias_key = key + ".bias"
+        bias = stc.get_tensor(bias_key, self.device, float2half = True, optional = True) if stc.has_tensor(bias_key) else None
+        self.inner = LinearFITQ2(
+            streams_or_q = streams_or_q,
+            s_row = s_row,
+            sign_in = sign_in,
+            out_signs = out_signs,
+            code = code,
+            unit = unit,
+            rot_in = rec.rot_in,
+            rot_out = rec.rot_out,
+            bias = bias,
+            out_dtype = self.out_dtype,
+            key = self.key,
+        )
+        self.quant_type = "fitq2"
+        return True
+
+
     @override
     def can_defer_load(self):
         if self.is_sliced: return False
@@ -677,6 +731,7 @@ class Linear(Module):
         if self.alt_key:
             keys += [self.alt_key]
         if any(self.load_exl3(k) for k in keys): return
+        if any(self.load_fitq2(k) for k in keys): return
         if any(self.load_fp16(k) for k in keys): return
         raise ValueError(f"No tensors found for {self.key} matching supported quantization format.")
 
@@ -1032,6 +1087,8 @@ class Linear(Module):
         # alt_key is only used when loading unquantized model
         if self.is_exl3_storage(self.key):
             return "exl3"
+        if self.is_fitq2_storage(self.key):
+            return "fitq2"
         else:
             return None
 
@@ -1041,6 +1098,9 @@ class Linear(Module):
         # alt_key is only used when loading unquantized model
         if self.is_exl3_storage(self.key):
             return sum(self.config.stc.get_tensor_sizes(prefix = self.key))
+        if self.is_fitq2_storage(self.key):
+            rec = self.config.stc.get_fitq2_record(self.key)
+            return sum(self.config.stc.get_tensor_size(part, optional = True) for part in rec.parts.values())
         else:
             return 2 * self.in_features * self.out_features
     def storage_size(self):

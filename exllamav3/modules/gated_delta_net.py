@@ -13,6 +13,7 @@ from .gated_rmsnorm import GatedRMSNorm
 from ..cache import Cache
 from ..util.tensor import g_tensor_cache
 from .multilinear import SlicedMultiLinear
+from .quant.fitq2 import can_fuse_fitq2_linears, forward_fitq2_batch
 import os
 
 # Sliced qkv+z projection bundle at decode for the split-projection GDN (Qwen3.5 / Qwen3.8 style):
@@ -1751,6 +1752,15 @@ class GatedDeltaNet(Module):
                 not (self._lora_qkvz and params.get("use_lora", True))
             ):
                 qkv, z = self.project_qkvz_sliced(x, bsz, seqlen)
+            elif (
+                not (self._lora_qkvz and params.get("use_lora", True)) and
+                can_fuse_fitq2_linears((self.qkv_proj, self.z_proj), params)
+            ):
+                qkv, z = forward_fitq2_batch(
+                    [self.qkv_proj.inner, self.z_proj.inner],
+                    x,
+                    out_dtypes = [_proj_dtype, self.z_proj.out_dtype],
+                )
             else:
                 qkv = self.qkv_proj.forward(x, params, out_dtype = _proj_dtype)
                 z = self.z_proj.forward(x, params)   # fp32: the gated norm takes a bf16 or fp32 gate

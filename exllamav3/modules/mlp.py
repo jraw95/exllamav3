@@ -13,6 +13,7 @@ from ..constants import MAX_MLP_INTERMEDIATE
 from ..model.model_tp_alloc import TPAllocation
 from .multilinear import MultiLinear
 from .quant.exl3 import LinearEXL3
+from .quant.fitq2 import can_fuse_fitq2_linears, forward_fitq2_batch
 from ..util.backend import DECODE_MAX_BSZ
 from ..util.tensor import g_tensor_cache
 
@@ -1051,8 +1052,11 @@ class GatedMLP(Module):
                 self.bc.run_bszN(xv, d.view(xv.shape), use_lora)
 
             elif self.multi_gu[s] is None or bsz * q_len > 32:
-                g = self.gates[s].forward(x, params)
-                u = self.ups[s].forward(x, params)
+                if not gu_lora and can_fuse_fitq2_linears((self.gates[s], self.ups[s]), params):
+                    g, u = forward_fitq2_batch([self.gates[s].inner, self.ups[s].inner], x)
+                else:
+                    g = self.gates[s].forward(x, params)
+                    u = self.ups[s].forward(x, params)
                 if "capture_sens" in params:
                     capture_out_sensitivity(
                         params["capture_sens"], self.gates[s], self.ups[s], self.downs[s],

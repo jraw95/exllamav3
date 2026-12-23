@@ -52,6 +52,7 @@ def convert_dtype(dt: str):
     elif dt == "F8_E4M3": return torch.float8_e4m3fn, None, 1
     elif dt == "F8_E5M2": return torch.float8_e5m2, None, 1
     elif dt == "U8": return torch.uint8, np.uint8, 1
+    elif dt == "U32": return torch.uint32, np.uint32, 4
     else:
         raise ValueError(f"Unknown dtype {dt}")
 
@@ -421,9 +422,15 @@ class SafetensorsCollection:
         self.first_open_time = None
         self.disk_handles = []
         self.checked_markers = set()
+        self.fitq2_manifest = None
+        self._fitq2_sign_cache: dict[tuple[str, str], torch.Tensor] = {}
 
         self.tensor_files = []
         self.add_tensor_files(directory)
+        manifest_path = os.path.join(directory, "fitq_manifest.json")
+        if os.path.isdir(directory) and os.path.isfile(manifest_path):
+            from .fitq2_manifest import load_fitq2_manifest
+            self.fitq2_manifest = load_fitq2_manifest(manifest_path, verify_signature = True)
 
         self.new_tensors = None
         self.deferred_mode = False
@@ -460,7 +467,7 @@ class SafetensorsCollection:
             header = read_header(st_file, self.tensor_name_fixes)
             self.file_headers[st_file] = header
             for key in header.keys():
-                if key in ["__metadata__", "_header_offset"]:
+                if key in ["__metadata__", "_header_offset"] or key.startswith("__fitq_"):
                     continue
                 for k, v in self.tensor_name_fixes.items():
                     if key.endswith(k):
@@ -982,6 +989,42 @@ class SafetensorsCollection:
             h.close()
         self.disk_handles = []
         self.arena_snapshot = None
+        self._fitq2_sign_cache.clear()
+
+
+    def get_fitq2_record(self, key: str):
+        """Return the FitQ 2.0 packed/plain8 manifest record for a Linear key, or None."""
+        manifest = self.fitq2_manifest
+        if manifest is None:
+            return None
+        rec = manifest.tensors.get(f"{key}.weight")
+        if rec is None:
+            rec = manifest.tensors.get(key)
+        if rec is None or rec.kind not in ("packed", "plain8"):
+            return None
+        primary = rec.parts["streams"] if rec.kind == "packed" else rec.parts["u8"]
+        if not self.has_tensor(primary):
+            return None
+        return rec
+
+
+    def get_fitq2_sign_in(self, sign_name: str, device: torch.device | str) -> torch.Tensor:
+        """Load a shared FitQ 2.0 input-rotation sign table once per (name, device)."""
+        dev = torch.device(device)
+        cache_key = (sign_name, str(dev))
+        cached = self._fitq2_sign_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        manifest = self.fitq2_manifest
+        if manifest is None or sign_name not in manifest.tensors:
+            raise ValueError(f"Missing FitQ 2.0 sign_in record {sign_name!r}")
+        rec = manifest.tensors[sign_name]
+        if rec.kind != "signs":
+            raise ValueError(f"Expected FitQ 2.0 signs record for {sign_name!r}, got {rec.kind!r}")
+        words = self.get_tensor(rec.parts["bits"], dev, no_defer = True, arena = False)
+        words = words.view(torch.int32).contiguous()
+        self._fitq2_sign_cache[cache_key] = words
+        return words
 
 
     @cached_property
@@ -1258,6 +1301,15 @@ class VariantSafetensorsCollection(SafetensorsCollection):
         return stc.get_tensor(key, *args, **kwargs)
 
 
+    def get_tensor_meta(
+        self,
+        key: str,
+        optional: bool = True,
+    ) -> dict | None:
+        stc = self.find_stc(key)
+        return stc.get_tensor_meta(key, optional = optional)
+
+
     def get_tensor_handle(
         self,
         key: str,
@@ -1270,6 +1322,21 @@ class VariantSafetensorsCollection(SafetensorsCollection):
 
     def get_codebook_marker(self, key: str, value: int) -> torch.Tensor | None:
         return self.find_stc(key).get_codebook_marker(key, value)
+
+
+    def get_fitq2_record(self, key: str):
+        stc = self.find_stc(f"{key}.weight")
+        rec = stc.get_fitq2_record(key)
+        if rec is not None:
+            return rec
+        return self.find_stc(key).get_fitq2_record(key)
+
+
+    def get_fitq2_sign_in(self, sign_name: str, device: torch.device | str) -> torch.Tensor:
+        for _, _, stc in self.stcs:
+            if stc.fitq2_manifest is not None and sign_name in stc.fitq2_manifest.tensors:
+                return stc.get_fitq2_sign_in(sign_name, device)
+        return self.main.get_fitq2_sign_in(sign_name, device)
 
 
     def close(self):
