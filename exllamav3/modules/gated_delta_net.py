@@ -1801,14 +1801,14 @@ class GatedDeltaNet(Module):
                 if not xh.is_contiguous():
                     xh = xh.contiguous()
                 ext.gdn_ba_gemv(xh, self._fitq2_ba_wt, self._fitq2_ba_bias, ba)
-                b = ba[:, :, :nv] if bsz * seqlen == 1 else ba[:, :, :nv].contiguous()
-                a = ba[:, :, nv:] if bsz * seqlen == 1 else ba[:, :, nv:].contiguous()
+                b = ba[:, :, :nv]
+                a = ba[:, :, nv:]
             else:
                 b = self.b_proj.forward(x, params)
                 a = self.a_proj.forward(x, params)
 
-            if _conv_token_major and bsz * seqlen > 32:
-                mixed_qkv, conv_token_major = qkv, True   # the decode kernel wants channel-major bf16
+            if _conv_token_major and (bsz * seqlen > 32 or (qkv.is_cuda and qkv.dtype in (torch.half, torch.float))):
+                mixed_qkv, conv_token_major = qkv, True
             elif seqlen == 1:
                 mixed_qkv = qkv.to(torch.bfloat16).view(bsz, self.fdim_qkv, 1)
             else:
@@ -1824,6 +1824,7 @@ class GatedDeltaNet(Module):
             )
 
         # Convolution
+        direct_staged = save_history and self.num_householder == 1 and staged_conv is not None
         mixed_qkv = causal_conv1d_update(
             mixed_qkv = mixed_qkv,
             conv_state = conv_state,
@@ -1834,6 +1835,7 @@ class GatedDeltaNet(Module):
             params = params,
             token_major = conv_token_major,
             incremental = bool(spec_step),
+            out = staged_conv if direct_staged else None,
         )
         qkv_tuple = None
         if self.num_householder > 1:
@@ -1861,7 +1863,7 @@ class GatedDeltaNet(Module):
                     self.num_k_heads, self.num_v_heads, self.k_head_dim, self.v_head_dim, P,
                 )
                 mixed_qkv = conv_exp
-        elif save_history:
+        elif save_history and not direct_staged:
             mixed_qkv = staged_conv.copy_(mixed_qkv)
 
         # Delta rule

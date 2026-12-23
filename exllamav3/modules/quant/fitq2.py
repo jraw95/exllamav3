@@ -115,6 +115,35 @@ class LinearFITQ2(torch.nn.Module):
         self.out_signs = None
         self.bias = None
 
+    def get_bias_tensor(self):
+        return self.bias
+
+    def reconstruct_columns(self, cols: torch.Tensor, out: torch.Tensor):
+        """Reconstruct unrotated FP16 weight columns [K, len(cols)] into out (used by SparseHead)."""
+        dev = self.s_row.device
+        cols = cols.to(device=dev, dtype=torch.long)
+        n_total, k = self.out_features, self.in_features
+        override = self.unit if self.code.words else 0.0
+        chunk_n = 8192
+        for n0 in range(0, n_total, chunk_n):
+            n1 = min(n0 + chunk_n, n_total)
+            mask = (cols >= n0) & (cols < n1)
+            idx = mask.nonzero(as_tuple=False).squeeze(1)
+            if not idx.numel():
+                continue
+            cn = n1 - n0
+            if self.code.words:
+                src_slice = self.streams_or_q[:, n0 // 16:n1 // 16, :].contiguous()
+            else:
+                src_slice = self.streams_or_q[n0:n1, :].contiguous()
+            w_rot = torch.empty((cn, k), dtype=torch.half, device=dev)
+            ext.fitq2_reconstruct_rotated_fp16(src_slice, self.s_row[n0:n1], w_rot, self.code.code_id, override)
+            out_sgn = self.out_signs[n0 // 32:n1 // 32] if self.out_signs.numel() else self.out_signs
+            w_out = _had(w_rot.T.contiguous(), out_sgn, post=True)
+            sel = w_out.index_select(1, cols.index_select(0, idx) - n0)
+            sel = _had(sel.T.contiguous(), self.sign_in, post=True).T
+            out.index_copy_(1, idx, sel)
+
     def _reference(self, xh, out_dtype=None):
         w = xh.new_empty((self.out_features, self.in_features))
         override = self.unit if self.code.words else 0.0

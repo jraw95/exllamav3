@@ -8,6 +8,7 @@
 #include "util.cuh"
 #include "graph.cuh"
 #include "norm.cuh"
+#include "hgemm.cuh"
 
 namespace py = pybind11;
 
@@ -325,6 +326,8 @@ void ple_decode_fused_kernel
     const int conv_k,
     const int conv_dil,
     const int state_stride,
+    const int state_cols,
+    const bool save_history,
     const float rms_eps,
     const float norm_bias,
     const float gate_scale,
@@ -348,6 +351,22 @@ void ple_decode_fused_kernel
     __shared__ float s_dot[32];
     __shared__ float s_v2[32];
     __shared__ float s_params[2];
+
+    const int hist_win = HAS_CONV ? ((conv_k - 1) * conv_dil) : 0;
+    const int hist_dst0 = (HAS_CONV && save_history && conv_state && hist_win > 0) ? (state_cols - (hist_win + S)) : 0;
+    if constexpr (HAS_CONV)
+    {
+        if (save_history && conv_state && hist_win > 0 && hist_dst0 > 0)
+        {
+            for (int d = tid; d < D; d += PLE_DEC_THREADS)
+            {
+                half* row = conv_state + (h_off + (size_t) d) * (size_t) state_stride;
+                for (int j = hist_win - 1; j >= 0; --j)
+                    row[hist_dst0 + j] = row[j];
+            }
+            __syncthreads();
+        }
+    }
 
     for (int t = 0; t < S; ++t)
     {
@@ -465,11 +484,21 @@ void ple_decode_fused_kernel
                 if (conv_state && win > 0)
                 {
                     half* row = conv_state + c * (size_t) state_stride;
-                    for (int k = 0; k < conv_k - 1; ++k)
-                        acc = fmaf(__half2float(row[k * conv_dil]), __half2float(cw[k]), acc);
-                    for (int j = 0; j < win - 1; ++j)
-                        row[j] = row[j + 1];
-                    row[win - 1] = normed_h;
+                    if (save_history)
+                    {
+                        const int base = hist_dst0 + t;
+                        for (int k = 0; k < conv_k - 1; ++k)
+                            acc = fmaf(__half2float(row[base + k * conv_dil]), __half2float(cw[k]), acc);
+                        row[hist_dst0 + win + t] = normed_h;
+                    }
+                    else
+                    {
+                        for (int k = 0; k < conv_k - 1; ++k)
+                            acc = fmaf(__half2float(row[k * conv_dil]), __half2float(cw[k]), acc);
+                        for (int j = 0; j < win - 1; ++j)
+                            row[j] = row[j + 1];
+                        row[win - 1] = normed_h;
+                    }
                 }
                 acc = fmaf(__half2float(normed_h), __half2float(cw[conv_k - 1]), acc);
                 float conv_out = acc * __fdividef(1.0f, 1.0f + __expf(-acc));
@@ -513,7 +542,8 @@ void ple_forward_streams_decode
     double norm_bias,
     double gate_scale,
     int64_t conv_dilation,
-    double keep_scale
+    double keep_scale,
+    bool save_history
 )
 {
     py::gil_scoped_release release;
@@ -551,6 +581,7 @@ void ple_forward_streams_decode
     const bool has_conv = conv_w.has_value();
     int conv_k = 0;
     int state_stride = 0;
+    int state_cols = 0;
     half* conv_state_ptr = nullptr;
     const half* conv_w_ptr = nullptr;
     const void* norm_conv_ptr = nullptr;
@@ -569,11 +600,13 @@ void ple_forward_streams_decode
                     "ple_forward_streams_decode: multi-step conv decode requires conv_state");
         if (conv_state.has_value())
         {
+            const int64_t min_cols = save_history ? (win + S) : win;
             TORCH_CHECK(conv_state->dim() == 2 && conv_state->size(0) == hc &&
-                        conv_state->size(1) >= win && conv_state->stride(1) == 1 &&
+                        conv_state->size(1) >= min_cols && conv_state->stride(1) == 1 &&
                         conv_state->dtype() == at::kHalf,
-                        "ple_forward_streams_decode: conv_state must be (H * D, >=win) half with unit inner stride");
+                        "ple_forward_streams_decode: conv_state must be (H * D, >=win[+S]) half with unit inner stride");
             state_stride = (int) conv_state->stride(0);
+            state_cols = (int) conv_state->size(1);
             conv_state_ptr = (half*) conv_state->data_ptr();
         }
         conv_w_ptr = (const half*) conv_w->data_ptr();
@@ -581,8 +614,13 @@ void ple_forward_streams_decode
     }
 
     at::Tensor emb2 = emb.view({S, emb.size(2)});
+#if defined(USE_ROCM)
+    hgemm(emb2, key_w, key_buf);
+    hgemm(emb2, value_w, val_buf);
+#else
     at::mm_out(key_buf, emb2, key_w);
     at::mm_out(val_buf, emb2, value_w);
+#endif
 
     auto launch = [&] (auto tag_w, auto tag_conv)
     {
@@ -604,6 +642,8 @@ void ple_forward_streams_decode
             conv_k,
             (int) conv_dilation,
             state_stride,
+            state_cols,
+            save_history,
             (float) rms_eps,
             (float) norm_bias,
             (float) gate_scale,

@@ -251,8 +251,8 @@ void gated_delta_net_fused_op
 template <typename a_log_T>
 __global__ void gated_delta_net_fused_op_2_kernel
 (
-    const float* __restrict__ in_b,             // [B,S,H]
-    const float* __restrict__ in_a,             // [B,S,H]
+    const float* __restrict__ in_b,             // [B,S,H] (row stride ba_stride)
+    const float* __restrict__ in_a,             // [B,S,H] (row stride ba_stride)
     const bfloat16* __restrict__ in_dt_bias,    // [H]
     const a_log_T* __restrict__ in_a_log,       // [H]
     bfloat16* __restrict__ out_beta,            // [B,S,H]
@@ -260,6 +260,7 @@ __global__ void gated_delta_net_fused_op_2_kernel
     int B,
     int S,
     int H,
+    int ba_stride,
     int rows_per_block,
     const float beta_scale
 )
@@ -268,12 +269,12 @@ __global__ void gated_delta_net_fused_op_2_kernel
     int row = blockIdx.x * rows_per_block + threadIdx.x / H;
     if (row >= B * S) return;
 
-    in_b += row * H + t;
-    in_a += row * H + t;
+    in_b += (size_t) row * ba_stride + t;
+    in_a += (size_t) row * ba_stride + t;
     in_dt_bias += t;
     in_a_log += t;
-    out_beta += row * H + t;
-    out_g += row * H + t;
+    out_beta += (size_t) row * H + t;
+    out_g += (size_t) row * H + t;
 
     float beta = _sigmoid_fast_exp(*in_b) * beta_scale;
     float dt_bias = as_float(*in_dt_bias);
@@ -290,7 +291,7 @@ Transpose and qkv/z cast handled by Torch
 
 void gated_delta_net_fused_op_2
 (
-    const at::Tensor& b,            // [B,S,H] float
+    const at::Tensor& b,            // [B,S,H] float (contiguous or uniform row stride e.g. from fused [B,S,2*H])
     const at::Tensor& a,            // [B,S,H] float
     const at::Tensor& dt_bias,      // [H] bfloat16
     const at::Tensor& a_log,        // [H] float
@@ -323,6 +324,17 @@ void gated_delta_net_fused_op_2
 
     TORCH_CHECK(H <= FUSED_OP_2_THREADS, "gated_delta_net_fused_op_2: too many heads");
     if (b.numel() == 0) return;     // empty batch, sequence or heads: elementwise no-op
+    int ba_stride = (int) H;
+    if (!b.is_contiguous() || !a.is_contiguous())
+    {
+        TORCH_CHECK(b.stride(2) == 1 && a.stride(2) == 1, "gated_delta_net_fused_op_2: b and a must be contiguous along H");
+        int64_t sb1 = b.stride(1), sa1 = a.stride(1);
+        TORCH_CHECK(sb1 == sa1 && (B <= 1 || (b.stride(0) == (int64_t) S * sb1 && a.stride(0) == (int64_t) S * sa1)),
+                    "gated_delta_net_fused_op_2: b and a must share a uniform row stride");
+        ba_stride = (int) sb1;
+    }
+    TORCH_CHECK(beta.is_contiguous() && g.is_contiguous() && dt_bias.is_contiguous() && a_log.is_contiguous(),
+                "gated_delta_net_fused_op_2: outputs and params must be contiguous");
     int rows_per_block = FUSED_OP_2_THREADS / H;
     int threads = rows_per_block * H;
     int blocks = CEIL_DIVIDE(B * S, rows_per_block);
@@ -337,6 +349,7 @@ void gated_delta_net_fused_op_2
         B,                                      \
         S,                                      \
         H,                                      \
+        ba_stride,                              \
         rows_per_block,                         \
         beta_scale
 
@@ -1883,10 +1896,11 @@ void cuda_causal_conv1d_update_gr
     TORCH_CHECK(!graph || slots.has_value(), "cuda_causal_conv1d_update: graph capture requires slots");
 
     // Two element type families: bf16 throughout (the GDN / Mamba2 mixers, with optional token-major
-    // fp32 input to read qkv directly without an intermediate cast/transpose), or an fp16 state with
+    // fp16/fp32 input to read qkv directly without an intermediate cast/transpose), or an fp16 state with
     // fp32 weights and fp16 / fp32 activations (CausalConv)
     const bool fp = conv_state.scalar_type() == at::kHalf;
     const bool bf16_tm_f32 = !fp && token_major && x.scalar_type() == at::kFloat;
+    const bool bf16_tm_f16 = !fp && token_major && x.scalar_type() == at::kHalf;
 
     TORCH_CHECK(x.dim() == 3, "x must be (bsz, dim, seqlen), or (bsz, seqlen, dim) with token_major");
     int bsz = x.size(0);
@@ -1920,9 +1934,9 @@ void cuda_causal_conv1d_update_gr
     }
     else
     {
-        TORCH_CHECK(!dyn.has_value() && (!token_major || bf16_tm_f32),
-                    "cuda_causal_conv1d_update: the bf16 form is channel-major bf16 or token-major fp32, without dynamic taps");
-        if (!bf16_tm_f32) TORCH_CHECK_DTYPE(x, kBFloat16);
+        TORCH_CHECK(!dyn.has_value() && (!token_major || bf16_tm_f32 || bf16_tm_f16),
+                    "cuda_causal_conv1d_update: the bf16 form is channel-major bf16 or token-major fp16/fp32, without dynamic taps");
+        if (!bf16_tm_f32 && !bf16_tm_f16) TORCH_CHECK_DTYPE(x, kBFloat16);
         TORCH_CHECK_DTYPE(conv_state, kBFloat16);
         TORCH_CHECK_DTYPE(weight, kBFloat16);
         TORCH_CHECK_DTYPE_OPT(bias, kBFloat16);
@@ -2001,11 +2015,22 @@ void cuda_causal_conv1d_update_gr
         else              { LAUNCH_CONV_FP(false, false, TA, TB, DYN) }                   \
     }
 
-    // Token-major fp32 input into bf16 conv state/weight/out (direct qkv read for BC_GatedDeltaNetSplit)
+    // Token-major fp16/fp32 input into bf16 conv state/weight/out (direct qkv read without transpose/cast)
     #define LAUNCH_CONV_TM_F32(ACT, HIST, INCR)                                           \
     {                                                                                     \
         auto kernel = &conv1d_update_kernel<ACT, HIST, INCR, float, bfloat16, bfloat16, bfloat16, true, false>; \
         kernel<<<blocks, CONV1D_NUM_THREADS, 0, stream>>>(KERNEL_ARGS(float, bfloat16, bfloat16, bfloat16));    \
+        if (graph)                                                                        \
+        {                                                                                 \
+            graph->record_param((void*) kernel, GP_conv1d_state, 1);                      \
+            graph->record_param((void*) kernel, GP_conv1d_slots, 2);                      \
+            graph->record_param((void*) kernel, GP_end, 0);                               \
+        }                                                                                 \
+    }
+    #define LAUNCH_CONV_TM_F16(ACT, HIST, INCR)                                           \
+    {                                                                                     \
+        auto kernel = &conv1d_update_kernel<ACT, HIST, INCR, half, bfloat16, bfloat16, bfloat16, true, false>;  \
+        kernel<<<blocks, CONV1D_NUM_THREADS, 0, stream>>>(KERNEL_ARGS(half, bfloat16, bfloat16, bfloat16));     \
         if (graph)                                                                        \
         {                                                                                 \
             graph->record_param((void*) kernel, GP_conv1d_state, 1);                      \
@@ -2057,6 +2082,21 @@ void cuda_causal_conv1d_update_gr
             else              { LAUNCH_CONV_TM_F32(false, false, false) }
         }
     }
+    else if (bf16_tm_f16)
+    {
+        if (activation)
+        {
+            if (incremental)  { LAUNCH_CONV_TM_F16(true, true, true) }
+            else if (history) { LAUNCH_CONV_TM_F16(true, true, false) }
+            else              { LAUNCH_CONV_TM_F16(true, false, false) }
+        }
+        else
+        {
+            if (incremental)  { LAUNCH_CONV_TM_F16(false, true, true) }
+            else if (history) { LAUNCH_CONV_TM_F16(false, true, false) }
+            else              { LAUNCH_CONV_TM_F16(false, false, false) }
+        }
+    }
     else if (activation)
     {
         if (incremental)  LAUNCH_CONV(conv1d_update_kernel<true, true, true>)
@@ -2069,6 +2109,7 @@ void cuda_causal_conv1d_update_gr
         else if (history) LAUNCH_CONV(conv1d_update_kernel<false, true>)
         else              LAUNCH_CONV(conv1d_update_kernel<false, false>)
     }
+    #undef LAUNCH_CONV_TM_F16
     #undef LAUNCH_CONV_TM_F32
     #undef LAUNCH_CONV_FP_MODE
     #undef LAUNCH_CONV_FP

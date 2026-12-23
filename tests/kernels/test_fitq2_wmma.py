@@ -437,3 +437,135 @@ def test_moe_decode_fused_shared_parity(device, bsz, use_gate):
             sd = sd * torch.sigmoid((xb.float() @ gate_w.float())).double()[0, 0]
         ref[b] += sd
     assert relative(out, ref) < 1.5e-2
+
+
+def test_reconstruct_columns_parity(device):
+    a = matrix(device, "fq6", 512, 384)
+    cols = torch.tensor([0, 7, 127, 128, 255, 384, 511, 13], dtype=torch.long, device=device)
+    w_cols = torch.empty((a.in_features, len(cols)), dtype=torch.half, device=device)
+    a.reconstruct_columns(cols, w_cols)
+    x = torch.randn(4, a.in_features, device=device, dtype=torch.half)
+    y_ref = reference(a, x)[:, cols]
+    y_sub = x.float() @ w_cols.float()
+    assert relative(y_sub, y_ref) < 2e-3
+
+
+@pytest.mark.parametrize("R", [2, 4, 8, 12, 16])
+@pytest.mark.parametrize("fold,use_post", [(False, True), (True, True), (False, False)])
+def test_gr_mix_rocm_wmma_parity(device, R, fold, use_post):
+    H, D, LR = 4, 512, 64
+    M = LR + (H if use_post else 0)
+    streams = torch.randn(R, H, D, device=device, dtype=torch.float32) * 0.5
+    w_raw = torch.randn(H * D, device=device, dtype=torch.half) * 0.1
+    w_h = (w_raw.float() + 1.0).half().contiguous()
+    fn = (torch.randn(M, H * D, device=device, dtype=torch.half) / math.sqrt(H * D)).contiguous()
+    up = (torch.randn(H * D, LR, device=device, dtype=torch.half) / math.sqrt(LR)).contiguous()
+    upx = up.view(H, D // 4, 4, LR).permute(0, 1, 3, 2).contiguous()
+    eps = 1e-6
+
+    s_ref = streams.clone()
+    y_prev = (torch.randn(R, D, device=device, dtype=torch.half) * 0.3) if fold else None
+    post_prev = (torch.rand(R, H, device=device, dtype=torch.float32) * 2.0) if fold else None
+    if fold:
+        s_ref = s_ref + post_prev.unsqueeze(-1) * y_prev.float().unsqueeze(-2)
+
+    normed = s_ref * torch.rsqrt(s_ref.pow(2).mean(-1, keepdim=True) + eps) * w_h.float().view(H, D)
+    flat = normed.flatten(-2)
+    t = torch.nn.functional.silu((flat @ fn[:LR].float().T) / H)
+    g = t @ up.float().T
+    mixed_ref = (torch.sigmoid(g).view(R, H, D) * normed).mean(dim=-2)
+    post_ref = (2.0 * torch.sigmoid((flat @ fn[LR:].float().T) / H)) if use_post else None
+
+    s_test = streams.clone()
+    dots = torch.empty((R, M + 1, H), dtype=torch.float32, device=device)
+    post_out = torch.empty((R, H), dtype=torch.float32, device=device) if use_post else None
+    mixed_out = torch.empty((R, D), dtype=torch.half, device=device)
+    ext.gr_mix(s_test, None, fn, upx, w_h, eps, dots, post_out, mixed_out, y_prev, post_prev)
+
+    assert relative(mixed_out, mixed_ref.double()) < 5e-3
+    if use_post:
+        assert relative(post_out, post_ref.double()) < 5e-3
+    if fold:
+        assert relative(s_test, s_ref.double()) < 1e-5
+
+
+@pytest.mark.parametrize("m", [1, 4, 8, 16])
+@pytest.mark.parametrize("k,n", [(2048, 2048), (6144, 2048), (2048, 6144)])
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.half])
+def test_hgemm_skinny_wmma_parity(device, m, k, n, out_dtype):
+    a = torch.randn(m, k, device=device, dtype=torch.half) * 0.25
+    b = (torch.randn(k, n, device=device, dtype=torch.half) / math.sqrt(k))
+    c = torch.empty((m, n), device=device, dtype=out_dtype)
+    ext.hgemm(a, b, c)
+    ref = a.double() @ b.double()
+    assert relative(c, ref) < (2e-3 if out_dtype == torch.half else 1e-3)
+
+
+def test_gdn_zero_copy_verify_parity(device):
+    bsz, seqlen, dim, ksz = 1, 8, 512, 4
+    nv = 32
+    # 1. Strided b/a slice parity in gated_delta_net_fused_op_2
+    ba = torch.randn(bsz, seqlen, 2 * nv, device=device, dtype=torch.float32)
+    dt_bias = torch.randn(nv, device=device, dtype=torch.bfloat16)
+    a_log = torch.randn(nv, device=device, dtype=torch.float32) * 0.2
+    beta_c = torch.empty((bsz, seqlen, nv), device=device, dtype=torch.bfloat16)
+    g_c = torch.empty((bsz, seqlen, nv), device=device, dtype=torch.float32)
+    beta_s = torch.empty_like(beta_c)
+    g_s = torch.empty_like(g_c)
+    ext.gated_delta_net_fused_op_2(ba[:, :, :nv].contiguous(), ba[:, :, nv:].contiguous(), dt_bias, a_log, beta_c, g_c, 1.0)
+    ext.gated_delta_net_fused_op_2(ba[:, :, :nv], ba[:, :, nv:], dt_bias, a_log, beta_s, g_s, 1.0)
+    assert torch.equal(beta_c, beta_s)
+    assert torch.equal(g_c, g_s)
+
+    # 2. Token-major FP16 input into cuda_causal_conv1d_update vs channel-major BF16
+    qkv_h = torch.randn(bsz, seqlen, dim, device=device, dtype=torch.half)
+    qkv_cm = qkv_h.transpose(1, 2).to(torch.bfloat16).contiguous()
+    w = torch.randn(dim, ksz, device=device, dtype=torch.bfloat16) * 0.25
+    st0 = torch.randn(2, dim, ksz + 16, device=device, dtype=torch.bfloat16)
+    slots = torch.tensor([1], device=device, dtype=torch.int32)
+    st_cm, st_tm = st0.clone(), st0.clone()
+    out_cm = torch.empty((bsz, seqlen, dim), device=device, dtype=torch.bfloat16)
+    out_tm = torch.empty_like(out_cm)
+    ext.cuda_causal_conv1d_update(qkv_cm, st_cm, slots, w, None, out_cm, True, True, False, None, False)
+    ext.cuda_causal_conv1d_update(qkv_h, st_tm, slots, w, None, out_tm, True, True, False, None, True)
+    assert relative(out_tm.float(), out_cm.float().double()) < 1e-2
+    assert relative(st_tm[1].float(), st_cm[1].float().double()) < 1e-2
+
+
+def test_ple_decode_save_history_parity(device):
+    H, D, S, ple_dim, ksz, dil = 4, 256, 8, 256, 4, 3
+    win = (ksz - 1) * dil
+    state_cols = win + 16
+    hc = H * D
+    streams0 = torch.randn(1, S, H, D, device=device, dtype=torch.float32) * 0.5
+    emb = torch.randn(1, S, ple_dim, device=device, dtype=torch.half) * 0.25
+    key_w = torch.randn(ple_dim, hc, device=device, dtype=torch.half) / math.sqrt(ple_dim)
+    val_w = torch.randn(ple_dim, D, device=device, dtype=torch.half) / math.sqrt(ple_dim)
+    nk_w = torch.randn(hc, device=device, dtype=torch.half) * 0.1
+    nq_w = torch.randn(hc, device=device, dtype=torch.half) * 0.1
+    nc_w = torch.randn(hc, device=device, dtype=torch.half) * 0.1
+    conv_w = torch.randn(hc, 1, ksz, device=device, dtype=torch.half) * 0.2
+    cs0 = torch.randn(hc, state_cols, device=device, dtype=torch.half) * 0.2
+
+    # Reference: sequential no-history step-by-step vs save_history=True single pass
+    s_ref = streams0.clone()
+    cs_ref = cs0.clone()
+    key_buf = torch.empty((S, hc), device=device, dtype=torch.half)
+    val_buf = torch.empty((S, D), device=device, dtype=torch.half)
+    ext.ple_forward_streams_decode(
+        s_ref, emb, key_w, val_w, nk_w, nq_w, nc_w, conv_w, cs_ref,
+        key_buf, val_buf, 1e-6, 1.0, 1.0 / math.sqrt(D), dil, 1.0, False,
+    )
+
+    s_hist = streams0.clone()
+    cs_hist = cs0.clone()
+    ext.ple_forward_streams_decode(
+        s_hist, emb, key_w, val_w, nk_w, nq_w, nc_w, conv_w, cs_hist,
+        key_buf, val_buf, 1e-6, 1.0, 1.0 / math.sqrt(D), dil, 1.0, True,
+    )
+
+    assert relative(s_hist, s_ref.double()) < 1e-4
+    # Rewind 0 tokens: trailing win columns of cs_hist must match cs_ref[:, :win]
+    assert torch.equal(cs_hist[:, -win:], cs_ref[:, :win])
+    # Rewind S tokens: prefix before the S new tokens must match original cs0[:, :win]
+    assert torch.equal(cs_hist[:, state_cols - S - win:state_cols - S], cs0[:, :win])
