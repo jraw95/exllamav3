@@ -120,6 +120,16 @@ class Model_LSMixin(ABC):
                     raise
 
 
+    def _post_load_fitq2_core(self, config: Config):
+        if (
+            os.environ.get("EXL3_FITQ2_CORE_PLAIN8", "1").strip().lower() not in ("0", "false", "no", "off")
+            and not getattr(config.infer_params, "packed_fp16_source", False)
+            and torch.cuda.is_available()
+        ):
+            from ..modules.quant.fitq2 import predecode_dense_core_fitq2_to_plain8_tiled
+            predecode_dense_core_fitq2_to_plain8_tiled(self)
+
+
     def _load_single(
         self,
         progressbar: bool,
@@ -150,6 +160,8 @@ class Model_LSMixin(ABC):
                 if attached_modules:
                     self._load_attached(attached_modules.get(idx, ()), device)
                 progress.update(idx + 1)
+        if device.type == "cuda":
+            self._post_load_fitq2_core(config)
 
 
     def default_load_shape_dtype(self, chunk_size):
@@ -226,6 +238,8 @@ class Model_LSMixin(ABC):
                         stcs[id(am.config.stc)] = am.config.stc
             for stc in stcs.values():
                 stc.close()
+        if completed:
+            self._post_load_fitq2_core(config)
 
 
     def _load_autosplit_body(
@@ -699,6 +713,11 @@ class Model_LSMixin(ABC):
     ):
         for h in getattr(self.config, "moe_cpu_hosts", {}).values():
             h.begin_pass()
+        # Prefill chunks may grow internal scratch pools (e.g. FitQ2 MoeScratch), so drop any
+        # previously captured target decode segments before running prefill.
+        tcache = getattr(self, "_target_hip_graph_cache", None)
+        if tcache is not None:
+            tcache.clear()
         self.run_section(x, params, 0, self.last_kv_end, True)
         hc_flush(params)
         params.pop("_gr_export_next", None)
@@ -733,6 +752,21 @@ class Model_LSMixin(ABC):
                 if out is not None:
                     return out
                 start = 1
+        elif end > start:
+            from .hip_graph import TargetSegmentHipGraphCache, is_target_graph_enabled
+            tcache = getattr(self, "_target_hip_graph_cache", None)
+            if tcache is not None or is_target_graph_enabled():
+                if tcache is None:
+                    tcache = TargetSegmentHipGraphCache()
+                    self._target_hip_graph_cache = tcache
+                x = tcache.forward_segmented(self, x, params, start, end)
+                hc_flush(params)
+                params.pop("_gr_export_next", None)
+                params.pop("resid_defer", None)
+                pending = params.pop("resid_pending", None)
+                if pending is not None:
+                    x += pending
+                return x
         x = self.run_section(x, params, start, end, False)
         hc_flush(params)
         params.pop("_gr_export_next", None)

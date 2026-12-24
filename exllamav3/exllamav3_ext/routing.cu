@@ -1911,6 +1911,12 @@ void routing_std
     int num_threads = num_warps * 32;
     size_t shmem = (num_experts + num_warps) * sizeof(float);
 
+#if defined(USE_ROCM)
+    // RDNA4 (gfx12): 1-launch fused FP16 WMMA projection + parallel warp top-k/softmax for bsz = 1..16.
+    if (routing_std_wmma_fused_try(hidden, gate_t, scores, topk_indices, topk_weights, per_expert_scale, bias, stream))
+        return;
+#endif
+
     if (f32)
     {
         // float32 logits: the fixed-order fp32 projection for every row count, and the top-k

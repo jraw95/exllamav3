@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <cuda_fp16.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/MemoryOverlap.h>
@@ -45,12 +46,51 @@ struct Input
     u32 rows, k;
     bool half;
 #if defined(__GFX12__)
+    __device__ __forceinline__ void load4(size_t idx, float (&v)[4]) const
+    {
+        if (half)
+        {
+            const __half* p = (const __half*)x + idx;
+            if (((uintptr_t)p & 7u) == 0u)
+            {
+                const uint2 raw = *(const uint2*)p;
+                const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+                const float2 f0 = __half22float2(h2[0]);
+                const float2 f1 = __half22float2(h2[1]);
+                v[0] = f0.x;
+                v[1] = f0.y;
+                v[2] = f1.x;
+                v[3] = f1.y;
+            }
+            else
+            {
+#pragma unroll
+                for (int i = 0; i < 4; i++)
+                    v[i] = __half2float(p[i]);
+            }
+        }
+        else
+        {
+            const float* p = (const float*)x + idx;
+            if (((uintptr_t)p & 15u) == 0u)
+            {
+                const float4 f = *(const float4*)p;
+                v[0] = f.x;
+                v[1] = f.y;
+                v[2] = f.z;
+                v[3] = f.w;
+            }
+            else
+            {
+#pragma unroll
+                for (int i = 0; i < 4; i++)
+                    v[i] = p[i];
+            }
+        }
+    }
     __device__ int read(u32 row, u32 col, float (&v)[4]) const
     {
-        const size_t idx = (size_t)row * k + col;
-#pragma unroll
-        for (int i = 0; i < 4; i++)
-            v[i] = half ? __half2float(((const __half*)x)[idx + i]) : ((const float*)x)[idx + i];
+        load4((size_t)row * k + col, v);
         rotate<true>(v, signs, col);
         int mx = 0;
 #pragma unroll
@@ -220,7 +260,7 @@ struct Grp
     void* out;
     float unit, centre;
     u32 code, blocks, first, groups, base;
-    bool split, half;
+    bool split, half, tiled_plain8;
 };
 struct Batch
 {
@@ -235,6 +275,19 @@ struct Batch
 template <int I>
 __device__ __forceinline__ void decode_block(const Grp& g, u32 nb, u32 block, u32 b, v2i (&weights)[8])
 {
+    if constexpr (I == 15)
+    {
+        if (g.tiled_plain8)
+        {
+            const u32 lane = threadIdx.x & 31u;
+            const u32 n_tile = block * 8u + (threadIdx.x >> 5);
+            const u32 off = (lane & 15u) * 16u + (lane >> 4) * 8u;
+#pragma unroll
+            for (int i = 0; i < 8; i++)
+                weights[i] = *(const v2i*)(g.src + ((size_t)n_tile * (nb * 8u) + (b * 8u + i)) * 256u + off);
+            return;
+        }
+    }
     const TileReader<I> reader(g.src, g.blocks * 8, nb * 8);
 #pragma unroll
     for (int i = 0; i < 8; i++)
@@ -249,42 +302,125 @@ __device__ __forceinline__ void multiply(const Batch& batch, const Grp& g, u32 b
     const auto x = batch.x;
     const int8_t* plane = g.split ? x.hi : x.q8;
     const float* correction = g.split ? x.cb16 : x.cb8;
-    for (u32 b = begin; b < end; b++)
+    // For P == 1 (1..16 rows) and single compile-time code, burst 4 tiles at a time
+    // (2 halves per K-block) so 4 tiles stay in flight while halving unrolled code size and VGPRs.
+    if constexpr (P == 1 && sizeof...(Is) == 1)
     {
-        // Reuse a decoded block while retiring one row fragment at a time.
-        v2i weights[8];
-        if constexpr (sizeof...(Is) == 1)
-            (decode_block<Is>(g, nb, block, b, weights), ...);
-        else
-            ((g.code == Is ? decode_block<Is>(g, nb, block, b, weights) : void()), ...);
-#pragma unroll
-        for (int p = 0; p < P; p++)
+        constexpr int CodeI = (0 + ... + Is);
+        if (begin >= end)
+            return;
+        const u32 tn = g.blocks * 8u;
+        const u32 n_tile = block * 8u + (threadIdx.x >> 5);
+        const u32 row = mn(r, batch.rows - 1);
+        const float s_mult = g.split ? 1.f : 256.f;
+        const TileReader<CodeI> reader(g.src, tn, nb * 8u);
+        for (u32 b = begin; b < end; b++)
         {
-            u32 row = mn(p * 16 + r, batch.rows - 1);
-            size_t off = ((size_t)row * nb + b) * 128 + h * 8;
+            const size_t off = ((size_t)row * nb + b) * 128 + h * 8;
+            const u32 k_base = b * 8u;
             v8i acc = {}, low = {};
-#pragma unroll
-            for (int i = 0; i < 8; i++)
+#pragma unroll 1
+            for (int half_b = 0; half_b < 2; half_b++)
             {
-                v2i a = *(const v2i*)(plane + off + i * 16);
-                acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, weights[i], true, a, acc, false);
+                const u32 k0 = k_base + half_b * 4u;
+                const size_t off_h = off + (size_t)(half_b * 64);
+                if constexpr (CodeI == 15)
+                {
+                    const u32 p8_off = r * 16u + h * 8u;
+                    v2i w[4];
+                    if (g.tiled_plain8)
+                    {
+#pragma unroll
+                        for (int t = 0; t < 4; t++)
+                            w[t] = *(const v2i*)(g.src + ((size_t)n_tile * (nb * 8u) + (k0 + t)) * 256u + p8_off);
+                    }
+                    else
+                    {
+#pragma unroll
+                        for (int t = 0; t < 4; t++)
+                            w[t] = reader.read(n_tile, k0 + t);
+                    }
+#pragma unroll
+                    for (int t = 0; t < 4; t++)
+                    {
+                        v2i a = *(const v2i*)(plane + off_h + t * 16);
+                        acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, w[t], true, a, acc, false);
+                        if (g.split)
+                        {
+                            v2i z = *(const v2i*)(x.lo + off_h + t * 16);
+                            low = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, w[t], false, z, low, false);
+                        }
+                    }
+                }
+                else
+                {
+                    typename TileReader<CodeI>::Raw raw[4];
+#pragma unroll
+                    for (int t = 0; t < 4; t++)
+                        reader.load(n_tile, k0 + t, raw[t]);
+#pragma unroll
+                    for (int t = 0; t < 4; t++)
+                    {
+                        v2i w = reader.decode(raw[t]);
+                        v2i a = *(const v2i*)(plane + off_h + t * 16);
+                        acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, w, true, a, acc, false);
+                        if (g.split)
+                        {
+                            v2i z = *(const v2i*)(x.lo + off_h + t * 16);
+                            low = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, w, false, z, low, false);
+                        }
+                    }
+                }
             }
             if (g.split)
-            {
-#pragma unroll
-                for (int i = 0; i < 8; i++)
-                {
-                    v2i z = *(const v2i*)(x.lo + off + i * 16);
-                    low = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, weights[i], false, z, low, false);
-                }
                 acc = acc * 256 + low;
-            }
-            u32 idx = mn(p * 16 + r, batch.rows - 1) * nb + b;
-            float s = x.sx[idx] * (g.split ? 1.f : 256.f);
+            u32 idx = row * nb + b;
+            float s = x.sx[idx] * s_mult;
             float c = correction[idx] * g.centre;
 #pragma unroll
             for (int j = 0; j < 8; j++)
-                f[p][j] += float(acc[j]) * s - c;
+                f[0][j] += float(acc[j]) * s - c;
+        }
+    }
+    else
+    {
+        for (u32 b = begin; b < end; b++)
+        {
+            // Reuse a decoded block while retiring one row fragment at a time.
+            v2i weights[8];
+            if constexpr (sizeof...(Is) == 1)
+                (decode_block<Is>(g, nb, block, b, weights), ...);
+            else
+                ((g.code == Is ? decode_block<Is>(g, nb, block, b, weights) : void()), ...);
+#pragma unroll
+            for (int p = 0; p < P; p++)
+            {
+                u32 row = mn(p * 16 + r, batch.rows - 1);
+                size_t off = ((size_t)row * nb + b) * 128 + h * 8;
+                v8i acc = {}, low = {};
+#pragma unroll
+                for (int i = 0; i < 8; i++)
+                {
+                    v2i a = *(const v2i*)(plane + off + i * 16);
+                    acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, weights[i], true, a, acc, false);
+                }
+                if (g.split)
+                {
+#pragma unroll
+                    for (int i = 0; i < 8; i++)
+                    {
+                        v2i z = *(const v2i*)(x.lo + off + i * 16);
+                        low = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, weights[i], false, z, low, false);
+                    }
+                    acc = acc * 256 + low;
+                }
+                u32 idx = mn(p * 16 + r, batch.rows - 1) * nb + b;
+                float s = x.sx[idx] * (g.split ? 1.f : 256.f);
+                float c = correction[idx] * g.centre;
+#pragma unroll
+                for (int j = 0; j < 8; j++)
+                    f[p][j] += float(acc[j]) * s - c;
+            }
         }
     }
 }
@@ -320,21 +456,25 @@ __device__ __forceinline__ bool merge(const Batch& batch, u32 id, u32 group, u32
         {
             float4 a = {};
             const u32 count = last - first + 1, end = first + count * (shard + 1) / shards;
-            for (u32 q = first + count * shard / shards; q < end; q += 8)
+            u32 q = first + count * shard / shards;
+            for (; q + 4 <= end; q += 4)
             {
-                float4 e[8];
-#pragma unroll
-                for (int j = 0; j < 8; j++)
-                    e[j] = *buffer(mn(q + j, end - 1), m);
-#pragma unroll
-                for (int j = 0; j < 8; j++)
-                    if (q + j < end)
-                    {
-                        a.x += e[j].x;
-                        a.y += e[j].y;
-                        a.z += e[j].z;
-                        a.w += e[j].w;
-                    }
+                float4 e0 = *buffer(q + 0, m);
+                float4 e1 = *buffer(q + 1, m);
+                float4 e2 = *buffer(q + 2, m);
+                float4 e3 = *buffer(q + 3, m);
+                a.x += e0.x + e1.x + e2.x + e3.x;
+                a.y += e0.y + e1.y + e2.y + e3.y;
+                a.z += e0.z + e1.z + e2.z + e3.z;
+                a.w += e0.w + e1.w + e2.w + e3.w;
+            }
+            for (; q < end; q++)
+            {
+                float4 e = *buffer(q, m);
+                a.x += e.x;
+                a.y += e.y;
+                a.z += e.z;
+                a.w += e.w;
             }
             ((float4*)part[shards == 1 ? m : M + m * shards + shard])[lane] = a;
         }
@@ -404,6 +544,272 @@ __global__ __launch_bounds__(256) void fitq2_gemv_kernel(const Batch batch, std:
                     v[j] = part[m][lane * 4 + j] * (g.unit * g.scale[col + j]);
                 rotate<false>(v, g.signs, col);
                 store_output(g.out, g.half, (size_t)m * g.blocks * 128 + col, v);
+            }
+        }
+        __syncthreads();
+        u = end;
+    }
+#endif
+}
+
+// Dedicated high-occupancy (<= 64 VGPR, 8,196 B LDS) N-major plain8 [tn, tk, 256] WMMA GEMV for M=1..16.
+// Reads L2-resident quantized activations (batch.x) with zero __syncthreads() in the K-loop and
+// software-pipelined 4-tile sequential DRAM bursts overlapped with v_wmma_i32_16x16x16_iu8.
+template <bool Split>
+__global__ __launch_bounds__(256, 4) void fitq2_plain8_tiled_gemv_wmma_kernel(const Batch batch)
+{
+#if defined(__GFX12__)
+    if (blockIdx.x >= batch.groups)
+        return;
+    __shared__ float part[16][128];
+    __shared__ int ready;
+
+    int index = 0;
+    while (blockIdx.x >= batch.matrices[index].first + batch.matrices[index].groups)
+        ++index;
+    const Grp g = batch.matrices[index];
+    const u32 group = blockIdx.x - g.first;
+    const u32 nb = batch.nb;
+    const u32 units = nb * g.blocks;
+    const u32 start = (u64)units * group / g.groups;
+    const u32 stop = (u64)units * (group + 1) / g.groups;
+    const u32 m = batch.rows;
+    const u32 lane = threadIdx.x & 31u;
+    const u32 wave = threadIdx.x >> 5;
+    const u32 r = lane & 15u;
+    const u32 h = lane >> 4;
+    const u32 row_m = mn(r, m - 1u);
+    const u32 tile_off = r * 16u + h * 8u;
+    const bool use_split = Split && g.split;
+    const int8_t* plane = use_split ? batch.x.hi : batch.x.q8;
+    const float* correction = use_split ? batch.x.cb16 : batch.x.cb8;
+    const float s_mult = use_split ? 1.f : 256.f;
+
+    for (u32 u = start; u < stop;)
+    {
+        const u32 block = u / nb;
+        const u32 b0 = block * nb;
+        const u32 end = mn(b0 + nb, stop);
+        const u32 b_begin = u - b0;
+        const u32 b_end = end - b0;
+        const u32 n_tile = block * 8u + wave;
+        float f[8] = {};
+
+        if (b_begin < b_end)
+        {
+            const uint8_t* w_wave = g.src + ((size_t)n_tile * (nb * 8u) + b_begin * 8u) * 256u;
+            v2i cur[4];
+#pragma unroll
+            for (int t = 0; t < 4; t++)
+                cur[t] = *(const v2i*)((w_wave + (size_t)t * 256u) + tile_off);
+            w_wave += 1024u;
+
+            u32 a_off = (row_m * nb + b_begin) * 128u + h * 8u;
+            u32 idx = row_m * nb + b_begin;
+            for (u32 b = b_begin; b < b_end; b++)
+            {
+                v8i acc = {};
+                v8i low = {};
+
+                // Prefetch tiles 4..7 of K-block b while WMMA-ing tiles 0..3 (cur).
+                v2i nxt[4];
+#pragma unroll
+                for (int t = 0; t < 4; t++)
+                    nxt[t] = *(const v2i*)((w_wave + (size_t)t * 256u) + tile_off);
+                w_wave += 1024u;
+
+#pragma unroll
+                for (int t = 0; t < 4; t++)
+                {
+                    v2i a = *(const v2i*)((plane + (size_t)t * 16u) + a_off);
+                    acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, cur[t], true, a, acc, false);
+                }
+                if constexpr (Split)
+                {
+                    if (use_split)
+                    {
+#pragma unroll
+                        for (int t = 0; t < 4; t++)
+                        {
+                            v2i z = *(const v2i*)((batch.x.lo + (size_t)t * 16u) + a_off);
+                            low = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, cur[t], false, z, low, false);
+                        }
+                    }
+                }
+
+                // Prefetch tiles 0..3 of K-block b+1 (if any) while WMMA-ing tiles 4..7 (nxt).
+                if (b + 1u < b_end)
+                {
+#pragma unroll
+                    for (int t = 0; t < 4; t++)
+                        cur[t] = *(const v2i*)((w_wave + (size_t)t * 256u) + tile_off);
+                    w_wave += 1024u;
+                }
+
+#pragma unroll
+                for (int t = 0; t < 4; t++)
+                {
+                    v2i a = *(const v2i*)((plane + (size_t)(64u + t * 16u)) + a_off);
+                    acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, nxt[t], true, a, acc, false);
+                }
+                if constexpr (Split)
+                {
+                    if (use_split)
+                    {
+#pragma unroll
+                        for (int t = 0; t < 4; t++)
+                        {
+                            v2i z = *(const v2i*)((batch.x.lo + (size_t)(64u + t * 16u)) + a_off);
+                            low = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, nxt[t], false, z, low, false);
+                        }
+                        acc = acc * 256 + low;
+                    }
+                }
+
+                const float s = batch.x.sx[idx] * s_mult;
+                const float c = correction[idx] * g.centre;
+#pragma unroll
+                for (int j = 0; j < 8; j++)
+                    f[j] += float(acc[j]) * s - c;
+                a_off += 128u;
+                idx += 1u;
+            }
+        }
+
+        if (r < m)
+        {
+#pragma unroll
+            for (int j = 0; j < 8; j++)
+                part[r][wave * 16u + h * 8u + j] = f[j];
+        }
+        __syncthreads();
+        const u32 first = (((u64)b0 + 1) * g.groups - 1) / units;
+        const u32 last = (((u64)b0 + nb) * g.groups - 1) / units;
+        if (merge(batch, g.base + block, group, first, last, part, ready))
+        {
+            const u32 col = block * 128u + lane * 4u;
+            for (u32 row = wave; row < m; row += 8u)
+            {
+                float v[4];
+#pragma unroll
+                for (int j = 0; j < 4; j++)
+                    v[j] = part[row][lane * 4u + j] * (g.unit * g.scale[col + j]);
+                rotate<false>(v, g.signs, col);
+                store_output(g.out, g.half, (size_t)row * g.blocks * 128u + col, v);
+            }
+        }
+        __syncthreads();
+        u = end;
+    }
+#endif
+}
+
+// Dedicated high-occupancy (< 80 VGPR, < 4 KB I-cache) fq6 (index 14) WMMA GEMV for M=1..16.
+// Uses 4-tile burst TileReader<14> loads overlapped with v_wmma_i32_16x16x16_iu8 and L2-resident batch.x.
+template <bool Split>
+__global__ __launch_bounds__(256, 4) void fitq2_fq6_gemv_wmma_kernel(const Batch batch)
+{
+#if defined(__GFX12__)
+    if (blockIdx.x >= batch.groups)
+        return;
+    __shared__ float part[16][128];
+    __shared__ int ready;
+
+    int index = 0;
+    while (blockIdx.x >= batch.matrices[index].first + batch.matrices[index].groups)
+        ++index;
+    const Grp g = batch.matrices[index];
+    const u32 group = blockIdx.x - g.first;
+    const u32 nb = batch.nb;
+    const u32 units = nb * g.blocks;
+    const u32 start = (u64)units * group / g.groups;
+    const u32 stop = (u64)units * (group + 1) / g.groups;
+    const u32 m = batch.rows;
+    const u32 lane = threadIdx.x & 31u;
+    const u32 wave = threadIdx.x >> 5;
+    const u32 r = lane & 15u;
+    const u32 h = lane >> 4;
+    const u32 row_m = mn(r, m - 1u);
+    const bool use_split = Split && g.split;
+    const int8_t* plane = use_split ? batch.x.hi : batch.x.q8;
+    const float* correction = use_split ? batch.x.cb16 : batch.x.cb8;
+    const float s_mult = use_split ? 1.f : 256.f;
+    const TileReader<14> reader(g.src, g.blocks * 8u, nb * 8u);
+
+    for (u32 u = start; u < stop;)
+    {
+        const u32 block = u / nb;
+        const u32 b0 = block * nb;
+        const u32 end = mn(b0 + nb, stop);
+        const u32 b_begin = u - b0;
+        const u32 b_end = end - b0;
+        const u32 n_tile = block * 8u + wave;
+        float f[8] = {};
+
+        for (u32 b = b_begin; b < b_end; b++)
+        {
+            const u32 off = (row_m * nb + b) * 128u + h * 8u;
+            const u32 k_base = b * 8u;
+            v8i acc = {};
+            v8i low = {};
+#pragma unroll 1
+            for (int half_b = 0; half_b < 2; half_b++)
+            {
+                const u32 k0 = k_base + (u32)(half_b * 4);
+                const u32 off_h = off + (u32)(half_b * 64);
+                typename TileReader<14>::Raw raw[4];
+#pragma unroll
+                for (int t = 0; t < 4; t++)
+                    reader.load(n_tile, k0 + (u32)t, raw[t]);
+#pragma unroll
+                for (int t = 0; t < 4; t++)
+                {
+                    v2i w = reader.decode(raw[t]);
+                    v2i a = *(const v2i*)((plane + (size_t)t * 16u) + off_h);
+                    acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, w, true, a, acc, false);
+                    if constexpr (Split)
+                    {
+                        if (use_split)
+                        {
+                            v2i z = *(const v2i*)((batch.x.lo + (size_t)t * 16u) + off_h);
+                            low = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, w, false, z, low, false);
+                        }
+                    }
+                }
+            }
+            if constexpr (Split)
+            {
+                if (use_split)
+                    acc = acc * 256 + low;
+            }
+            const u32 idx = row_m * nb + b;
+            const float s = batch.x.sx[idx] * s_mult;
+            const float c = correction[idx] * g.centre;
+#pragma unroll
+            for (int j = 0; j < 8; j++)
+                f[j] += float(acc[j]) * s - c;
+        }
+
+        if (r < m)
+        {
+#pragma unroll
+            for (int j = 0; j < 8; j++)
+                part[r][wave * 16u + h * 8u + j] = f[j];
+        }
+        __syncthreads();
+        const u32 first = (((u64)b0 + 1) * g.groups - 1) / units;
+        const u32 last = (((u64)b0 + nb) * g.groups - 1) / units;
+        if (merge(batch, g.base + block, group, first, last, part, ready))
+        {
+            const u32 col = block * 128u + lane * 4u;
+            for (u32 row = wave; row < m; row += 8u)
+            {
+                float v[4];
+#pragma unroll
+                for (int j = 0; j < 4; j++)
+                    v[j] = part[row][lane * 4u + j] * (g.unit * g.scale[col + j]);
+                rotate<false>(v, g.signs, col);
+                store_output(g.out, g.half, (size_t)row * g.blocks * 128u + col, v);
             }
         }
         __syncthreads();
@@ -573,15 +979,29 @@ struct Weights
     const uint8_t* src;
     u32 tn, tk, index;
     Fitq2CodeDesc code;
+    bool tiled_plain8 = false;
     Weights(const Context& ctx, const Tensor& t, int marker) : src((const uint8_t*)t.data_ptr()), code(lookup(marker))
     {
         TORCH_CHECK(t.numel() > 0, "Empty FITQ2 weights");
         if (code.family == Family::plain8)
         {
-            TORCH_CHECK(t.dim() == 2 && t.size(0) % 16 == 0 && t.size(1) % 16 == 0, "Expected plain8 [N,K]");
-            ctx.check(t, at::kByte, t.sizes(), 8);
-            tn = t.size(0) / 16;
-            tk = t.size(1) / 16;
+            if (t.dim() == 3)
+            {
+                TORCH_CHECK(t.size(0) > 0 && t.size(1) > 0 && t.size(2) == 256,
+                            "Expected plain8 [N,K] or tiled [tn,tk,256]");
+                ctx.check(t, at::kByte, t.sizes(), 8);
+                tn = t.size(0);
+                tk = t.size(1);
+                tiled_plain8 = true;
+            }
+            else
+            {
+                TORCH_CHECK(t.dim() == 2 && t.size(0) % 16 == 0 && t.size(1) % 16 == 0,
+                            "Expected plain8 [N,K] or tiled [tn,tk,256]");
+                ctx.check(t, at::kByte, t.sizes(), 8);
+                tn = t.size(0) / 16;
+                tk = t.size(1) / 16;
+            }
         }
         else
         {
@@ -639,7 +1059,7 @@ struct GemvSchedule
 };
 
 GemvSchedule schedule_gemv_groups(Grp* grps, const double* cost, size_t size, double total, int k, u32 nb,
-                                  u32 max_sk = 0)
+                                  u32 max_sk = 0, bool cap_small = false)
 {
     // 256 groups fill all wave slots. Long K benefits from an extra
     // 128 groups. Small expert lists spend more time merging
@@ -667,14 +1087,14 @@ GemvSchedule schedule_gemv_groups(Grp* grps, const double* cost, size_t size, do
                     ng += d;
                     break;
                 }
-                if (g.blocks % (ng - d) == 0)
+                if (ng > d && g.blocks % (ng - d) == 0)
                 {
                     ng -= d;
                     break;
                 }
             }
         }
-        u32 sk_cap = (max_sk && g.blocks >= 16) ? std::min(nb, max_sk) : nb;
+        u32 sk_cap = (max_sk && (cap_small || g.blocks >= 16)) ? std::min(nb, max_sk) : nb;
         g.groups = std::min(ng, g.blocks * sk_cap);
         g.first = grp_sum;
         grp_sum += g.groups;
@@ -711,6 +1131,11 @@ void fitq2_decode_u8_slice(Tensor src, Tensor out, int code_id, int n_offset)
                 "Invalid column slice");
     ctx.check(out, at::kByte, {w.tk, out.size(1), 256}, 8);
     at::assert_no_overlap(src, out);
+    if (w.tiled_plain8)
+    {
+        out.copy_(src.narrow(0, n_offset / 16, out.size(1)).transpose(0, 1));
+        return;
+    }
     launch_slice(ctx, w, out, n_offset / 16, out.size(1), Codes{});
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -815,6 +1240,7 @@ void fitq2_gemv_wmma(const Tensors& src, const Tensors& scales, const Tensors& s
         g.blocks = n / 128;
         g.split = split[j];
         g.half = y[j].scalar_type() == at::kHalf;
+        g.tiled_plain8 = w.tiled_plain8;
         // Very low rates are limited by decoder work rather than bytes.
         cost[j] = double(g.blocks) * batch.nb * (w.index == 15 ? 64 : std::max(w.code.words(), 14));
         total += cost[j];
@@ -935,9 +1361,7 @@ __global__ void fitq2_moe_quant_dual_kernel(Input in, const u32* __restrict__ sh
         const u32 col = b * 128 + lane * 4;
         const size_t base = (size_t)row * in.k + col;
         float v[4];
-#pragma unroll
-        for (int i = 0; i < 4; i++)
-            v[i] = in.half ? __half2float(((const __half*)in.x)[base + i]) : ((const float*)in.x)[base + i];
+        in.load4(base, v);
         rotate<true>(v, is_sh ? sh_signs : in.signs, col);
         quant_store_block(v, abs_max4(v), id, lane, out);
     }
@@ -1114,13 +1538,13 @@ __global__ __launch_bounds__(256) void fitq2_moe_decode_wmma_kernel(
 }
 
 // Fused gated activation + input Sylvester Hadamard rotation + decode-plane quantization.
-// If sh_by_tail=true: rows >= sh_threshold use sh_signs (for grouped verify where shared sits at the tail).
+// If sh_by_head=true: rows < sh_threshold use sh_signs (for grouped verify where shared sits at the head).
 // Otherwise: rows with (row % slots_per_tok == top_k) use sh_signs.
 __global__ void fitq2_act_rot_quant_kernel(const __half* __restrict__ g_buf, const __half* __restrict__ u_buf,
                                            const u32* __restrict__ signs, const u32* __restrict__ sh_signs,
                                            bool has_sh, u32 slots_per_tok, u32 top_k, Planes out, u32 rows,
                                            u32 interm, int act_type, float act_limit, bool gated,
-                                           bool sh_by_tail = false, u32 sh_threshold = 0)
+                                           bool sh_by_head = false, u32 sh_threshold = 0)
 {
 #if defined(__GFX12__)
     const u32 id = blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -1139,7 +1563,7 @@ __global__ void fitq2_act_rot_quant_kernel(const __half* __restrict__ g_buf, con
         float gv = gated ? __half2float(g_buf[base + i]) : uv;
         v[i] = eval_gated_act(gv, uv, act_type, act_limit, gated);
     }
-    const bool use_sh = has_sh && (sh_by_tail ? (row >= sh_threshold) : (row % slots_per_tok == top_k));
+    const bool use_sh = has_sh && (sh_by_head ? (row < sh_threshold) : (row % slots_per_tok == top_k));
     const u32* sgn = use_sh ? sh_signs : signs;
     rotate<true>(v, sgn, col);
     quant_store_block(v, abs_max4(v), id, lane, out);
@@ -1321,41 +1745,62 @@ __global__ __launch_bounds__(256) void fitq2_moe_grouped_wmma_kernel(
 #endif
 }
 
-// Single-workgroup GPU expert grouper for multi-token verify & batched decode (bsz 2..16, E <= 512).
-// Groups repeated expert picks across tokens so each active expert (and optional shared expert) is read once.
-__global__ void fitq2_moe_group_small_kernel(const int64_t* __restrict__ sel_experts,
+// Fused MoE verify prep kernel (bsz 2..16, E <= 512):
+// - blockIdx.x == 0: groups routed experts on device (scheduling shared expert FIRST at tasks[0], rows [0..bsz))
+//   and computes shared-expert sigmoid gate directly into w_sorted[0..bsz) with zero inter-WG race.
+// - blockIdx.x >= 1: rotates and quantizes routed (+ optional shared) input planes into x_gu.
+__global__ void fitq2_moe_prep_verify_kernel(Input in, const u32* __restrict__ sh_signs,
+                                             const __half* __restrict__ sh_gate_w, Planes x_gu,
+                                             const int64_t* __restrict__ sel_experts,
                                              const void* __restrict__ rw_ptr, bool rw_half,
-                                             const float* __restrict__ sh_scale, VerifyTask* __restrict__ tasks,
-                                             u32* __restrict__ num_tasks, u32* __restrict__ tok_sorted,
-                                             float* __restrict__ w_sorted, u32* __restrict__ inv_order, u32 bsz,
-                                             u32 top_k, u32 num_experts, bool has_sh)
+                                             VerifyTask* __restrict__ tasks, u32* __restrict__ num_tasks,
+                                             u32* __restrict__ tok_sorted, float* __restrict__ w_sorted,
+                                             u32* __restrict__ inv_order, u32 bsz, u32 top_k, u32 num_experts,
+                                             bool has_sh)
 {
 #if defined(__GFX12__)
-    __shared__ u32 counts[513];
-    __shared__ u32 offsets[514];
-    __shared__ u32 cursor[513];
     const u32 tid = threadIdx.x;
-    const u32 total_e = num_experts + (has_sh ? 1u : 0u);
-    for (u32 i = tid; i < total_e; i += blockDim.x)
-        counts[i] = 0;
+    const u32 lane = tid & 31u;
+    const u32 warp = tid >> 5;
+    if (blockIdx.x > 0u)
+    {
+        const u32 nb = in.k / 128u;
+        const u32 total_r = in.rows * nb;
+        const u32 total_q = has_sh ? (2u * total_r) : total_r;
+        const u32 id = (blockIdx.x - 1u) * 8u + warp;
+        if (id >= total_q)
+            return;
+        const bool is_sh = has_sh && (id >= total_r);
+        const u32 lid = is_sh ? (id - total_r) : id;
+        const u32 row = lid / nb;
+        const u32 b = lid % nb;
+        const u32 col = b * 128u + lane * 4u;
+        float v[4];
+        in.load4((size_t)row * in.k + col, v);
+        rotate<true>(v, is_sh ? sh_signs : in.signs, col);
+        quant_store_block(v, abs_max4(v), id, lane, x_gu);
+        return;
+    }
+
+    __shared__ u32 counts[512];
+    __shared__ u32 cursor[512];
+    __shared__ u32 w_cnt[16];
+    __shared__ u32 w_act[16];
+    for (u32 i = tid; i < num_experts; i += 256u)
+        counts[i] = 0u;
     __syncthreads();
 
     const u32 routed_n = bsz * top_k;
-    for (u32 i = tid; i < routed_n; i += blockDim.x)
+    for (u32 i = tid; i < routed_n; i += 256u)
         atomicAdd(&counts[(u32)sel_experts[i]], 1u);
-    if (has_sh && tid == 0)
-        counts[num_experts] = bsz;
     __syncthreads();
 
-    // Parallel wave-ballot + 8-warp prefix scan over total_e <= 513 entries (replaces serial thread-0 loop).
-    __shared__ u32 w_cnt[16];
-    __shared__ u32 w_act[16];
-    const u32 lane = tid & 31u;
-    const u32 warp = tid >> 5;
-    u32 c0 = (tid < total_e) ? counts[tid] : 0u;
-    u32 c1 = (tid + 256u < total_e) ? counts[tid + 256u] : 0u;
-    u32 a0 = c0 ? 1u : 0u;
-    u32 a1 = c1 ? 1u : 0u;
+    // Parallel 8-warp prefix scan over routed experts 0..num_experts-1 (<= 512).
+    // Shared expert (if present) is scheduled FIRST at tasks[0], rows [0..bsz) to avoid tail-wave stalls.
+    const u32 c0 = (tid < num_experts) ? counts[tid] : 0u;
+    const u32 c1 = (tid + 256u < num_experts) ? counts[tid + 256u] : 0u;
+    const u32 a0 = c0 ? 1u : 0u;
+    const u32 a1 = c1 ? 1u : 0u;
     auto warp_scan = [](u32 v, u32 lane_id) {
         for (int st = 1; st < 32; st <<= 1)
         {
@@ -1365,8 +1810,8 @@ __global__ void fitq2_moe_group_small_kernel(const int64_t* __restrict__ sel_exp
         }
         return v;
     };
-    u32 sc0 = warp_scan(c0, lane), sa0 = warp_scan(a0, lane);
-    u32 sc1 = warp_scan(c1, lane), sa1 = warp_scan(a1, lane);
+    const u32 sc0 = warp_scan(c0, lane), sa0 = warp_scan(a0, lane);
+    const u32 sc1 = warp_scan(c1, lane), sa1 = warp_scan(a1, lane);
     if (lane == 31u)
     {
         w_cnt[warp] = sc0;
@@ -1375,9 +1820,12 @@ __global__ void fitq2_moe_group_small_kernel(const int64_t* __restrict__ sel_exp
         w_act[8u + warp] = sa1;
     }
     __syncthreads();
-    if (tid == 0)
+    if (tid == 0u)
     {
-        u32 sum_c = 0u, sum_a = 0u;
+        u32 sum_c = has_sh ? bsz : 0u;
+        u32 sum_a = has_sh ? 1u : 0u;
+        if (has_sh)
+            tasks[0] = {num_experts, 0u, bsz, 1u};
         for (int w = 0; w < 16; w++)
         {
             u32 tc = w_cnt[w], ta = w_act[w];
@@ -1386,146 +1834,248 @@ __global__ void fitq2_moe_group_small_kernel(const int64_t* __restrict__ sel_exp
             sum_c += tc;
             sum_a += ta;
         }
-        // Tail element e == 512 (only possible when num_experts == 512 && has_sh)
-        if (total_e == 513u)
-        {
-            u32 c_last = counts[512];
-            offsets[512] = sum_c;
-            cursor[512] = sum_c;
-            if (c_last > 0u)
-            {
-                tasks[sum_a++] = {512u, sum_c, c_last, 1u};
-                sum_c += c_last;
-            }
-        }
-        offsets[total_e] = sum_c;
         *num_tasks = sum_a;
     }
     __syncthreads();
-    if (tid < total_e)
+    if (tid < num_experts)
     {
-        u32 off0 = w_cnt[warp] + sc0 - c0;
-        offsets[tid] = off0;
+        const u32 off0 = w_cnt[warp] + sc0 - c0;
         cursor[tid] = off0;
         if (c0 > 0u)
-        {
-            u32 t_idx = w_act[warp] + sa0 - 1u;
-            tasks[t_idx] = {tid, off0, c0, (has_sh && tid == num_experts) ? 1u : 0u};
-        }
+            tasks[w_act[warp] + sa0 - 1u] = {tid, off0, c0, 0u};
     }
-    if (tid + 256u < total_e && tid + 256u < 512u)
+    if (tid + 256u < num_experts)
     {
-        u32 e1 = tid + 256u;
-        u32 off1 = w_cnt[8u + warp] + sc1 - c1;
-        offsets[e1] = off1;
+        const u32 e1 = tid + 256u;
+        const u32 off1 = w_cnt[8u + warp] + sc1 - c1;
         cursor[e1] = off1;
         if (c1 > 0u)
-        {
-            u32 t_idx = w_act[8u + warp] + sa1 - 1u;
-            tasks[t_idx] = {e1, off1, c1, (has_sh && e1 == num_experts) ? 1u : 0u};
-        }
+            tasks[w_act[8u + warp] + sa1 - 1u] = {e1, off1, c1, 0u};
     }
     __syncthreads();
 
     const u32 slots_per_tok = top_k + (has_sh ? 1u : 0u);
-    for (u32 i = tid; i < routed_n; i += blockDim.x)
+    for (u32 i = tid; i < routed_n; i += 256u)
     {
-        u32 b = i / top_k;
-        u32 k = i % top_k;
-        u32 e = (u32)sel_experts[i];
-        u32 dst = atomicAdd(&cursor[e], 1u);
+        const u32 b = i / top_k;
+        const u32 k = i % top_k;
+        const u32 e = (u32)sel_experts[i];
+        const u32 dst = atomicAdd(&cursor[e], 1u);
         tok_sorted[dst] = b;
         w_sorted[dst] = rw_half ? __half2float(((const __half*)rw_ptr)[i]) : ((const float*)rw_ptr)[i];
         inv_order[b * slots_per_tok + k] = dst;
     }
-    if (has_sh && tid < bsz)
+    if (has_sh)
     {
-        u32 dst = offsets[num_experts] + tid;
-        tok_sorted[dst] = bsz + tid; // shared-rotated input plane row
-        w_sorted[dst] = sh_scale[tid];
-        inv_order[tid * slots_per_tok + top_k] = dst;
+        if (tid < bsz)
+        {
+            tok_sorted[tid] = bsz + tid; // shared-rotated input plane row
+            inv_order[tid * slots_per_tok + top_k] = tid;
+        }
+        const bool w_aligned = (((uintptr_t)sh_gate_w & 7u) == 0u);
+        for (u32 b = warp; b < bsz; b += 8u)
+        {
+            if (sh_gate_w)
+            {
+                float sum = 0.f;
+                const size_t base = (size_t)b * in.k;
+                for (u32 i = lane * 4u; i < in.k; i += 128u)
+                {
+                    float xv[4];
+                    in.load4(base + i, xv);
+                    if (w_aligned)
+                    {
+                        const uint2 raw_w = *(const uint2*)(sh_gate_w + i);
+                        const __half2* wh2 = reinterpret_cast<const __half2*>(&raw_w);
+                        const float2 wf0 = __half22float2(wh2[0]);
+                        const float2 wf1 = __half22float2(wh2[1]);
+                        sum += xv[0] * wf0.x + xv[1] * wf0.y + xv[2] * wf1.x + xv[3] * wf1.y;
+                    }
+                    else
+                    {
+#pragma unroll
+                        for (int j = 0; j < 4; j++)
+                            sum += xv[j] * __half2float(sh_gate_w[i + j]);
+                    }
+                }
+                for (int st = 1; st < 32; st *= 2)
+                    sum += xrow(sum, st);
+                if (!lane)
+                    w_sorted[b] = 1.f / (1.f + expf(-sum));
+            }
+            else if (!lane)
+            {
+                w_sorted[b] = 1.f;
+            }
+        }
     }
 #endif
 }
 
 #if defined(__GFX12__)
+template <int I>
+__device__ __forceinline__ v2i decode_expert_tile(const uint8_t* src, u32 n_blocks, u32 nb, u32 n_tile, u32 k_tile)
+{
+    const TileReader<I> reader(src, n_blocks * 8u, nb * 8u);
+    return reader.read(n_tile, k_tile);
+}
+
+template <int... Is>
+__device__ __forceinline__ v2i decode_expert_tile_any(const Fitq2ExpertDesc& d, u32 n_blocks, u32 nb, u32 n_tile,
+                                                      u32 k_tile, std::integer_sequence<int, Is...>)
+{
+    v2i w = {};
+    ((d.code == Is ? (void)(w = decode_expert_tile<Is>(d.src, n_blocks, nb, n_tile, k_tile)) : void()), ...);
+    return w;
+}
+
+// 4-tile burst WMMA loop for hot expert codes: issues 4 independent tile loads per half K-block
+// for maximum memory-level parallelism followed by unrolled decode + v_wmma_i32_16x16x16_iu8.
 template <int CodeI, bool UseSplit>
 __device__ __forceinline__ void verify_wmma_loop(const Fitq2ExpertDesc& d, const Planes& x, u32 n_blocks, u32 nb,
-                                                 u32 block, u32 row, u32 h, float (&f)[8])
+                                                 u32 b_begin, u32 b_end, u32 block, u32 row, u32 h, float (&f)[8])
 {
-    const auto reader = [&]() {
-        if constexpr (CodeI >= 0)
-            return TileReader<CodeI>(d.src, n_blocks * 8, nb * 8);
-        else
-            return 0;
-    }();
+    if (b_begin >= b_end)
+        return;
     const u32 wave = threadIdx.x >> 5;
     const int8_t* plane = UseSplit ? x.hi : x.q8;
     const float* correction = UseSplit ? x.cb16 : x.cb8;
     const float s_mult = UseSplit ? 1.f : 256.f;
-    for (u32 b = 0; b < nb; b++)
+    const TileReader<CodeI> reader(d.src, n_blocks * 8u, nb * 8u);
+    const u32 n_tile = block * 8u + wave;
+
+    for (u32 b = b_begin; b < b_end; b++)
     {
-        v2i weights[8];
-        if constexpr (CodeI >= 0)
-        {
-#pragma unroll
-            for (int i = 0; i < 8; i++)
-                weights[i] = reader.read(block * 8 + wave, b * 8 + i);
-        }
-        else
-        {
-            decode_expert_any(d, n_blocks, nb, block, b, weights, Codes{});
-        }
-        size_t off = ((size_t)row * nb + b) * 128 + h * 8;
+        const u32 off = (row * nb + b) * 128u + h * 8u;
+        const u32 k_base = b * 8u;
         v8i acc = {};
-#pragma unroll
-        for (int i = 0; i < 8; i++)
+        v8i low = {};
+#pragma unroll 1
+        for (int half_b = 0; half_b < 2; half_b++)
         {
-            v2i a = *(const v2i*)(plane + off + i * 16);
-            acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, weights[i], true, a, acc, false);
+            const u32 k0 = k_base + (u32)(half_b * 4);
+            const u32 off_h = off + (u32)(half_b * 64);
+            typename TileReader<CodeI>::Raw raw[4];
+#pragma unroll
+            for (int t = 0; t < 4; t++)
+                reader.load(n_tile, k0 + (u32)t, raw[t]);
+#pragma unroll
+            for (int t = 0; t < 4; t++)
+            {
+                v2i w = reader.decode(raw[t]);
+                v2i a = *(const v2i*)((plane + (size_t)t * 16u) + off_h);
+                acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, w, true, a, acc, false);
+                if constexpr (UseSplit)
+                {
+                    v2i z = *(const v2i*)((x.lo + (size_t)t * 16u) + off_h);
+                    low = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, w, false, z, low, false);
+                }
+            }
         }
         if constexpr (UseSplit)
-        {
-            v8i low = {};
-#pragma unroll
-            for (int i = 0; i < 8; i++)
-            {
-                v2i z = *(const v2i*)(x.lo + off + i * 16);
-                low = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, weights[i], false, z, low, false);
-            }
             acc = acc * 256 + low;
-        }
-        u32 idx = row * nb + b;
-        float s = x.sx[idx] * s_mult;
-        float c = correction[idx] * d.centre;
+        const u32 idx = row * nb + b;
+        const float s = x.sx[idx] * s_mult;
+        const float c = correction[idx] * d.centre;
 #pragma unroll
         for (int j = 0; j < 8; j++)
             f[j] += float(acc[j]) * s - c;
     }
 }
+
+// Compact non-unrolled fallback covering all 16 FitQ 2.0 codes (instantiated ONCE per kernel -> zero spills, < 4 KB).
+__device__ __forceinline__ void verify_wmma_loop_generic(const Fitq2ExpertDesc& d, const Planes& x, u32 n_blocks,
+                                                         u32 nb, u32 b_begin, u32 b_end, u32 block, u32 row, u32 h,
+                                                         float (&f)[8])
+{
+    const u32 wave = threadIdx.x >> 5;
+    const u32 n_tile = block * 8u + wave;
+    const bool use_split = d.split != 0u;
+    const int8_t* plane = use_split ? x.hi : x.q8;
+    const float* correction = use_split ? x.cb16 : x.cb8;
+    const float s_mult = use_split ? 1.f : 256.f;
+    for (u32 b = b_begin; b < b_end; b++)
+    {
+        const u32 off = (row * nb + b) * 128u + h * 8u;
+        const u32 k_base = b * 8u;
+        v8i acc = {};
+        v8i low = {};
+#pragma unroll 1
+        for (int i = 0; i < 8; i++)
+        {
+            v2i w = decode_expert_tile_any(d, n_blocks, nb, n_tile, k_base + i, Codes{});
+            v2i a = *(const v2i*)(plane + off + (u32)i * 16u);
+            acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, w, true, a, acc, false);
+            if (use_split)
+            {
+                v2i z = *(const v2i*)(x.lo + off + (u32)i * 16u);
+                low = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, w, false, z, low, false);
+            }
+        }
+        if (use_split)
+            acc = acc * 256 + low;
+        const u32 idx = row * nb + b;
+        const float s = x.sx[idx] * s_mult;
+        const float c = correction[idx] * d.centre;
+#pragma unroll
+        for (int j = 0; j < 8; j++)
+            f[j] += float(acc[j]) * s - c;
+    }
+}
+
+__device__ __forceinline__ void verify_wmma_dispatch(const Fitq2ExpertDesc& d, const Planes& x, u32 n_blocks, u32 nb,
+                                                     u32 b_begin, u32 b_end, u32 block, u32 row, u32 h, float (&f)[8])
+{
+    if (!d.split)
+    {
+        if (d.code == 9)
+            verify_wmma_loop<9, false>(d, x, n_blocks, nb, b_begin, b_end, block, row, h, f);
+        else if (d.code == 11)
+            verify_wmma_loop<11, false>(d, x, n_blocks, nb, b_begin, b_end, block, row, h, f);
+        else
+            verify_wmma_loop_generic(d, x, n_blocks, nb, b_begin, b_end, block, row, h, f);
+    }
+    else
+    {
+        if (d.code == 14)
+            verify_wmma_loop<14, true>(d, x, n_blocks, nb, b_begin, b_end, block, row, h, f);
+        else
+            verify_wmma_loop_generic(d, x, n_blocks, nb, b_begin, b_end, block, row, h, f);
+    }
+}
 #endif
 
 // Single-tile (<=16 rows) expert-grouped WMMA kernel for DFlash2 verify & batched decode (2..16 tokens).
-// Decodes each active expert once into Wave32 registers and multiplies all matching tokens in one WMMA pass.
-template <bool DualProj, bool IndirectIn>
+// Schedules tile_id outermost so tasks[0] (shared expert) launches in Wave 0 across all projections and splits.
+// When SplitK2=true (gate+up only): splits K into 2 halves and writes raw unrotated FP32 partials for
+// deterministic zero-atomic merge inside fitq2_verify_merge_act_rot_quant_kernel.
+template <bool DualProj, bool IndirectIn, bool SplitK2 = false>
 __global__ __launch_bounds__(256) void fitq2_moe_verify_wmma_kernel(
     const VerifyTask* __restrict__ tasks, const u32* __restrict__ num_tasks_ptr,
     const Fitq2ExpertDesc* __restrict__ primary_descs, const Fitq2ExpertDesc* __restrict__ second_descs,
     const Fitq2ExpertDesc* __restrict__ sh_primary, const Fitq2ExpertDesc* __restrict__ sh_second,
     const u32* __restrict__ tok_sorted, const float* __restrict__ w_sorted, Planes x, void* __restrict__ out_a,
-    void* __restrict__ out_b, u32 n_blocks, u32 nb)
+    void* __restrict__ out_b, u32 n_blocks, u32 nb, u32 total_slots = 0u)
 {
 #if defined(__GFX12__)
     const u32 num_tasks = *num_tasks_ptr;
-    const u32 total_per_proj = num_tasks * n_blocks;
-    const u32 total_groups = (DualProj ? 2u : 1u) * total_per_proj;
+    const u32 per_sk = (DualProj ? 2u : 1u) * n_blocks;
+    const u32 per_task = (SplitK2 ? 2u : 1u) * per_sk;
+    const u32 total_groups = num_tasks * per_task;
     if (blockIdx.x >= total_groups)
         return;
 
-    const bool is_second = DualProj && (blockIdx.x >= total_per_proj);
-    const u32 local_id = is_second ? (blockIdx.x - total_per_proj) : blockIdx.x;
-    const u32 tile_id = local_id / n_blocks;
-    const u32 block = local_id % n_blocks;
+    const u32 tile_id = blockIdx.x / per_task;
+    const u32 rem = blockIdx.x % per_task;
+    u32 sk = 0u;
+    u32 rem2 = rem;
+    if constexpr (SplitK2)
+    {
+        sk = rem / per_sk;
+        rem2 = rem % per_sk;
+    }
+    const bool is_second = DualProj && (rem2 >= n_blocks);
+    const u32 block = is_second ? (rem2 - n_blocks) : rem2;
     const VerifyTask task = tasks[tile_id];
     const u32 rc = task.row_count;
     const u32 r0 = task.row_start;
@@ -1541,69 +2091,130 @@ __global__ __launch_bounds__(256) void fitq2_moe_verify_wmma_kernel(
         __syncthreads();
     }
 
-    const u32 lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
-    const u32 r = lane & 15, h = lane >> 4;
-    const u32 local_m = mn(r, rc - 1);
+    const u32 lane = threadIdx.x & 31u, wave = threadIdx.x >> 5;
+    const u32 r = lane & 15u, h = lane >> 4;
+    const u32 local_m = mn(r, rc - 1u);
     const u32 row = IndirectIn ? sm_tok[local_m] : (r0 + local_m);
+    const u32 b_begin = SplitK2 ? (sk ? (nb >> 1) : 0u) : 0u;
+    const u32 b_end = SplitK2 ? (sk ? nb : (nb >> 1)) : nb;
 
     float f[8] = {};
-    if (!d.split)
-    {
-        if (d.code == 9)
-            verify_wmma_loop<9, false>(d, x, n_blocks, nb, block, row, h, f);
-        else if (d.code == 11)
-            verify_wmma_loop<11, false>(d, x, n_blocks, nb, block, row, h, f);
-        else if (d.code == 6)
-            verify_wmma_loop<6, false>(d, x, n_blocks, nb, block, row, h, f);
-        else if (d.code == 8)
-            verify_wmma_loop<8, false>(d, x, n_blocks, nb, block, row, h, f);
-        else if (d.code == 7)
-            verify_wmma_loop<7, false>(d, x, n_blocks, nb, block, row, h, f);
-        else
-            verify_wmma_loop<-1, false>(d, x, n_blocks, nb, block, row, h, f);
-    }
-    else
-    {
-        if (d.code == 14)
-            verify_wmma_loop<14, true>(d, x, n_blocks, nb, block, row, h, f);
-        else if (d.code == 11)
-            verify_wmma_loop<11, true>(d, x, n_blocks, nb, block, row, h, f);
-        else
-            verify_wmma_loop<-1, true>(d, x, n_blocks, nb, block, row, h, f);
-    }
+    verify_wmma_dispatch(d, x, n_blocks, nb, b_begin, b_end, block, row, h, f);
 
     __shared__ float part[16][128];
     if (r < rc)
     {
 #pragma unroll
         for (int j = 0; j < 8; j++)
-            part[r][wave * 16 + h * 8 + j] = f[j];
+            part[r][wave * 16u + h * 8u + j] = f[j];
     }
     __syncthreads();
 
-    const u32 col = block * 128 + lane * 4;
+    const u32 col = block * 128u + lane * 4u;
     void* dst = is_second ? out_b : out_a;
-    for (u32 m = wave; m < rc; m += 8)
+    if constexpr (SplitK2)
     {
+        for (u32 m = wave; m < rc; m += 8u)
+        {
+            const size_t row_idx = (size_t)sk * total_slots + (r0 + m);
+            *(float4*)((float*)dst + row_idx * n_blocks * 128u + col) = ((const float4*)part[m])[lane];
+        }
+    }
+    else
+    {
+        for (u32 m = wave; m < rc; m += 8u)
+        {
+            float v[4];
+#pragma unroll
+            for (int j = 0; j < 4; j++)
+                v[j] = part[m][lane * 4u + j] * (d.unit * d.scale[col + j]);
+            rotate<false>(v, d.signs, col);
+            if constexpr (!IndirectIn)
+            {
+                float rw = w_sorted[r0 + m];
+#pragma unroll
+                for (int j = 0; j < 4; j++)
+                    v[j] *= rw;
+            }
+            store_output(dst, IndirectIn, (size_t)(r0 + m) * n_blocks * 128u + col, v);
+        }
+    }
+#endif
+}
+
+// Deterministic split_k=2 merge + output scale/Had128 + FP16 parity round + gated activation + down-input Had128/quant.
+// Halves Hadamard epilogue work vs merging after rotation and matches SK=1/R=1 FP16 gate/up inputs with zero atomics.
+__global__ __launch_bounds__(256) void fitq2_verify_merge_act_rot_quant_kernel(
+    const VerifyTask* __restrict__ tasks, const u32* __restrict__ num_tasks_ptr,
+    const Fitq2ExpertDesc* __restrict__ gate_descs, const Fitq2ExpertDesc* __restrict__ up_descs,
+    const Fitq2ExpertDesc* __restrict__ sh_gate, const Fitq2ExpertDesc* __restrict__ sh_up,
+    const float* __restrict__ g_part, const float* __restrict__ u_part,
+    const u32* __restrict__ sgn_down, const u32* __restrict__ sgn_sh_down, Planes x_d,
+    u32 total_slots, u32 n_blocks, int act_type, float act_limit)
+{
+#if defined(__GFX12__)
+    const u32 num_tasks = *num_tasks_ptr;
+    if (blockIdx.x >= num_tasks * n_blocks)
+        return;
+
+    const u32 tile_id = blockIdx.x / n_blocks;
+    const u32 block = blockIdx.x % n_blocks;
+    const VerifyTask task = tasks[tile_id];
+    const u32 rc = task.row_count;
+    const u32 r0 = task.row_start;
+    const u32 lane = threadIdx.x & 31u;
+    const u32 wave = threadIdx.x >> 5;
+    if (wave >= rc)
+        return;
+
+    const Fitq2ExpertDesc dg = task.is_shared ? sh_gate[0] : gate_descs[task.expert];
+    const Fitq2ExpertDesc du = task.is_shared ? sh_up[0] : up_descs[task.expert];
+    const u32* sgn_d = task.is_shared ? sgn_sh_down : sgn_down;
+    const u32 interm = n_blocks * 128u;
+    const u32 col = block * 128u + lane * 4u;
+
+    float gs[4], us[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+    {
+        gs[j] = dg.unit * dg.scale[col + j];
+        us[j] = du.unit * du.scale[col + j];
+    }
+
+    for (u32 m = wave; m < rc; m += 8u)
+    {
+        const u32 slot = r0 + m;
+        const size_t off0 = (size_t)slot * interm + col;
+        const size_t off1 = (size_t)(total_slots + slot) * interm + col;
+        const float4 g0 = *(const float4*)(g_part + off0);
+        const float4 g1 = *(const float4*)(g_part + off1);
+        const float4 u0 = *(const float4*)(u_part + off0);
+        const float4 u1 = *(const float4*)(u_part + off1);
+        float vg[4] = {(g0.x + g1.x) * gs[0], (g0.y + g1.y) * gs[1],
+                       (g0.z + g1.z) * gs[2], (g0.w + g1.w) * gs[3]};
+        float vu[4] = {(u0.x + u1.x) * us[0], (u0.y + u1.y) * us[1],
+                       (u0.z + u1.z) * us[2], (u0.w + u1.w) * us[3]};
+        rotate<false>(vg, dg.signs, col);
+        rotate<false>(vu, du.signs, col);
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+        {
+            vg[j] = __half2float(__float2half_rn(vg[j]));
+            vu[j] = __half2float(__float2half_rn(vu[j]));
+        }
         float v[4];
 #pragma unroll
         for (int j = 0; j < 4; j++)
-            v[j] = part[m][lane * 4 + j] * (d.unit * d.scale[col + j]);
-        rotate<false>(v, d.signs, col);
-        if constexpr (!IndirectIn)
-        {
-            float rw = w_sorted[r0 + m];
-#pragma unroll
-            for (int j = 0; j < 4; j++)
-                v[j] *= rw;
-        }
-        store_output(dst, IndirectIn, (size_t)(r0 + m) * n_blocks * 128 + col, v);
+            v[j] = eval_gated_act(vg[j], vu[j], act_type, act_limit, true);
+        rotate<true>(v, sgn_d, col);
+        quant_store_block(v, abs_max4(v), slot * n_blocks + block, lane, x_d);
     }
 #endif
 }
 
 struct MoeScratch
 {
+    uint64_t epoch = 1;
     Tensor hi_gu, lo_gu, q8_gu, sx_gu, cb16_gu, cb8_gu;
     Tensor g_buf, u_buf;
     Tensor hi_d, lo_d, q8_d, sx_d, cb16_d, cb8_d;
@@ -1611,11 +2222,11 @@ struct MoeScratch
     Tensor parts, counts;
     Tensor tasks, num_tiles;
     Tensor sh_scale;
-    Tensor v_tasks, v_tok, v_w, v_inv;
+    Tensor v_tasks, v_tok, v_w, v_inv, v_gu_parts;
     Tensor gemv_parts, gemv_counts;
     int64_t gu_mk = 0, gu_mb = 0, act_mi = 0, d_mb = 0, out_mh = 0, parts_elems = 0, counts_slots = 0, task_cap = 0;
     int64_t gemv_parts_elems = 0, gemv_counts_slots = 0, sh_scale_cap = 0;
-    int64_t v_task_cap = 0, v_slot_cap = 0;
+    int64_t v_task_cap = 0, v_slot_cap = 0, v_gu_parts_elems = 0;
 
     Planes ensure_gu(const at::TensorOptions& opt, int64_t rows, int64_t k)
     {
@@ -1626,6 +2237,7 @@ struct MoeScratch
             lo_gu = at::empty({mk}, opt.dtype(at::kByte));
             q8_gu = at::empty({mk}, opt.dtype(at::kChar));
             gu_mk = mk;
+            epoch++;
         }
         if (gu_mb < mb)
         {
@@ -1633,6 +2245,7 @@ struct MoeScratch
             cb16_gu = at::empty({mb}, opt.dtype(at::kFloat));
             cb8_gu = at::empty({mb}, opt.dtype(at::kFloat));
             gu_mb = mb;
+            epoch++;
         }
         return {hi_gu.data_ptr<int8_t>(), lo_gu.data_ptr<uint8_t>(), q8_gu.data_ptr<int8_t>(),
                 sx_gu.data_ptr<float>(),  cb16_gu.data_ptr<float>(), cb8_gu.data_ptr<float>()};
@@ -1649,6 +2262,7 @@ struct MoeScratch
             lo_d = at::empty({mi}, opt.dtype(at::kByte));
             q8_d = at::empty({mi}, opt.dtype(at::kChar));
             act_mi = mi;
+            epoch++;
         }
         if (d_mb < mb)
         {
@@ -1656,6 +2270,7 @@ struct MoeScratch
             cb16_d = at::empty({mb}, opt.dtype(at::kFloat));
             cb8_d = at::empty({mb}, opt.dtype(at::kFloat));
             d_mb = mb;
+            epoch++;
         }
         return {hi_d.data_ptr<int8_t>(), lo_d.data_ptr<uint8_t>(), q8_d.data_ptr<int8_t>(),
                 sx_d.data_ptr<float>(),  cb16_d.data_ptr<float>(), cb8_d.data_ptr<float>()};
@@ -1668,6 +2283,7 @@ struct MoeScratch
         {
             out_slots = at::empty({mh}, opt.dtype(at::kFloat));
             out_mh = mh;
+            epoch++;
         }
     }
 
@@ -1678,11 +2294,13 @@ struct MoeScratch
         {
             parts = at::empty({elems}, opt.dtype(at::kFloat));
             parts_elems = elems;
+            epoch++;
         }
         if (counts_slots < out_blocks)
         {
             counts = at::zeros({out_blocks}, opt.dtype(at::kInt));
             counts_slots = out_blocks;
+            epoch++;
         }
     }
 
@@ -1692,9 +2310,13 @@ struct MoeScratch
         {
             tasks = at::empty({max_tiles * (int64_t)sizeof(TileTask)}, opt.dtype(at::kByte));
             task_cap = max_tiles;
+            epoch++;
         }
         if (!num_tiles.defined())
+        {
             num_tiles = at::empty({1}, opt.dtype(at::kInt));
+            epoch++;
+        }
     }
 
     float* ensure_sh_scale(const at::TensorOptions& opt, int64_t n)
@@ -1703,6 +2325,7 @@ struct MoeScratch
         {
             sh_scale = at::empty({n}, opt.dtype(at::kFloat));
             sh_scale_cap = n;
+            epoch++;
         }
         return sh_scale.data_ptr<float>();
     }
@@ -1713,16 +2336,33 @@ struct MoeScratch
         {
             v_tasks = at::empty({max_tasks * (int64_t)sizeof(VerifyTask)}, opt.dtype(at::kByte));
             v_task_cap = max_tasks;
+            epoch++;
         }
         if (!num_tiles.defined())
+        {
             num_tiles = at::empty({1}, opt.dtype(at::kInt));
+            epoch++;
+        }
         if (v_slot_cap < max_slots)
         {
             v_tok = at::empty({max_slots}, opt.dtype(at::kInt));
             v_w = at::empty({max_slots}, opt.dtype(at::kFloat));
             v_inv = at::empty({max_slots}, opt.dtype(at::kInt));
             v_slot_cap = max_slots;
+            epoch++;
         }
+    }
+
+    float* ensure_verify_gu_parts(const at::TensorOptions& opt, int64_t slots, int64_t interm)
+    {
+        int64_t elems = 4 * slots * interm;
+        if (v_gu_parts_elems < elems)
+        {
+            v_gu_parts = at::empty({elems}, opt.dtype(at::kFloat));
+            v_gu_parts_elems = elems;
+            epoch++;
+        }
+        return v_gu_parts.data_ptr<float>();
     }
 
     void ensure_gemv(const at::TensorOptions& opt, int64_t slots, int64_t m)
@@ -1732,11 +2372,13 @@ struct MoeScratch
         {
             gemv_parts = at::empty({elems}, opt.dtype(at::kFloat));
             gemv_parts_elems = elems;
+            epoch++;
         }
         if (gemv_counts_slots < slots)
         {
             gemv_counts = at::zeros({slots}, opt.dtype(at::kInt));
             gemv_counts_slots = slots;
+            epoch++;
         }
     }
 };
@@ -1747,7 +2389,23 @@ MoeScratch& moe_scratch(int dev_idx)
     TORCH_CHECK(dev_idx >= 0 && dev_idx < 16, "Unsupported GPU device index");
     return pool[dev_idx];
 }
+
+int fitq2_moe_verify_sk()
+{
+    static const int val = []() {
+        const char* s = std::getenv("EXL3_FITQ2_MOE_VERIFY_SK");
+        if (s && s[0])
+            return std::atoi(s) == 1 ? 1 : 2;
+        return 2;
+    }();
+    return val;
+}
 } // namespace
+
+uint64_t fitq2_moe_scratch_epoch(int device)
+{
+    return moe_scratch(device).epoch;
+}
 
 Tensor fitq2_build_expert_table(const Tensors& src, const Tensors& scales, const Tensors& signs,
                                 const std::vector<int>& codes, const std::vector<float>& units,
@@ -1763,6 +2421,7 @@ Tensor fitq2_build_expert_table(const Tensors& src, const Tensors& scales, const
     for (size_t i = 0; i < e; i++)
     {
         Weights w(ctx, src[i], codes[i]);
+        TORCH_CHECK(!w.tiled_plain8, "Expert tables require 2D plain8 or packed FitQ2 streams");
         TORCH_CHECK((int)w.tk * 16 == k && (int)w.tn * 16 == n, "Expert shape mismatch in table");
         ctx.check(scales[i], at::kFloat, {n});
         TORCH_CHECK(std::isfinite(units[i]) && units[i] > 0 && (w.index != 15 || units[i] == 1),
@@ -1848,11 +2507,94 @@ void fitq2_moe_decode(Tensor x, Tensor selected_experts, Tensor routing_weights,
     auto opt = x.options();
     Planes x_gu = sc.ensure_gu(opt, has_sh ? (2 * bsz) : bsz, k_in);
     Planes x_d = sc.ensure_down(opt, slots, interm);
-    sc.ensure_out(opt, slots, h_out);
+
+    const u32 nb_in = k_in / 128;
+    const u32 n_blocks_i = interm / 128;
+    const u32 n_blocks_h = h_out / 128;
+    const u32 nb_d = interm / 128;
+    const auto* gate_ptr = gated ? (const Fitq2ExpertDesc*)gate_table->data_ptr() : nullptr;
+    const auto* up_ptr = (const Fitq2ExpertDesc*)up_table.data_ptr();
+    const auto* down_ptr = (const Fitq2ExpertDesc*)down_table.data_ptr();
+    const int64_t* sel_ptr = selected_experts.data_ptr<int64_t>();
+
+    // Multi-token path (bsz 2..16, E <= 512): fuse input quant + GPU expert grouping (shared expert FIRST)
+    // and run deterministic split_k=2 gate+up merged directly into activation + down-input quant.
+    if (bsz >= 2 && num_experts <= 512)
+    {
+        const int max_tasks = std::min(bsz * top_k, num_experts) + (has_sh ? 1 : 0);
+        sc.ensure_verify(opt, max_tasks, slots);
+        sc.ensure_out(opt, slots, h_out);
+
+        const u32 q_waves = (u32)((has_sh ? 2 : 1) * bsz) * nb_in;
+        const u32 q_blocks = (q_waves + 7u) / 8u;
+        fitq2_moe_prep_verify_kernel<<<fitq2_pad_grid((int)(1u + q_blocks), 8), 256, 0, ctx.stream>>>(
+            in, sgn_sh_gu, sh_gate_w_ptr, x_gu, sel_ptr, routing_weights.data_ptr(),
+            routing_weights.scalar_type() == at::kHalf, (VerifyTask*)sc.v_tasks.data_ptr(),
+            (u32*)sc.num_tiles.data_ptr(), (u32*)sc.v_tok.data_ptr(), sc.v_w.data_ptr<float>(),
+            (u32*)sc.v_inv.data_ptr(), (u32)bsz, (u32)top_k, (u32)num_experts, has_sh);
+
+        const bool use_sk2 = gated && (nb_in >= 8u) && ((nb_in & 1u) == 0u) && (fitq2_moe_verify_sk() == 2);
+
+        if (use_sk2)
+        {
+            float* gu_parts = sc.ensure_verify_gu_parts(opt, slots, interm);
+            float* g_part = gu_parts;
+            float* u_part = gu_parts + (size_t)2 * slots * interm;
+            const u32 gu_grid = (u32)(4 * max_tasks) * n_blocks_i;
+            fitq2_moe_verify_wmma_kernel<true, true, true><<<fitq2_pad_grid(gu_grid, 8), 256, 0, ctx.stream>>>(
+                (const VerifyTask*)sc.v_tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), gate_ptr, up_ptr,
+                sh_gate_ptr, sh_up_ptr, (const u32*)sc.v_tok.data_ptr(), nullptr, x_gu, g_part, u_part, n_blocks_i,
+                nb_in, (u32)slots);
+
+            const u32 merge_grid = (u32)max_tasks * n_blocks_i;
+            fitq2_verify_merge_act_rot_quant_kernel<<<fitq2_pad_grid(merge_grid, 8), 256, 0, ctx.stream>>>(
+                (const VerifyTask*)sc.v_tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), gate_ptr, up_ptr,
+                sh_gate_ptr, sh_up_ptr, g_part, u_part, sgn_down, sgn_sh_down, x_d, (u32)slots, n_blocks_i,
+                act_type, act_limit);
+        }
+        else
+        {
+            if (gated)
+            {
+                const u32 gu_grid = (u32)(2 * max_tasks) * n_blocks_i;
+                fitq2_moe_verify_wmma_kernel<true, true, false><<<fitq2_pad_grid(gu_grid, 8), 256, 0, ctx.stream>>>(
+                    (const VerifyTask*)sc.v_tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), gate_ptr, up_ptr,
+                    sh_gate_ptr, sh_up_ptr, (const u32*)sc.v_tok.data_ptr(), nullptr, x_gu, sc.g_buf.data_ptr(),
+                    sc.u_buf.data_ptr(), n_blocks_i, nb_in);
+            }
+            else
+            {
+                const u32 gu_grid = (u32)max_tasks * n_blocks_i;
+                fitq2_moe_verify_wmma_kernel<false, true, false><<<fitq2_pad_grid(gu_grid, 8), 256, 0, ctx.stream>>>(
+                    (const VerifyTask*)sc.v_tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), up_ptr, nullptr,
+                    sh_up_ptr, nullptr, (const u32*)sc.v_tok.data_ptr(), nullptr, x_gu, sc.u_buf.data_ptr(), nullptr,
+                    n_blocks_i, nb_in);
+            }
+
+            const u32 act_waves = (u32)slots * n_blocks_i;
+            fitq2_act_rot_quant_kernel<<<fitq2_pad_grid((act_waves + 7) / 8, 8), 256, 0, ctx.stream>>>(
+                (const __half*)sc.g_buf.data_ptr(), (const __half*)sc.u_buf.data_ptr(), sgn_down, sgn_sh_down, has_sh,
+                slots_per_tok, top_k, x_d, slots, interm, act_type, act_limit, gated, true, (u32)bsz);
+        }
+
+        const u32 dn_grid = (u32)max_tasks * n_blocks_h;
+        fitq2_moe_verify_wmma_kernel<false, false, false><<<fitq2_pad_grid(dn_grid, 8), 256, 0, ctx.stream>>>(
+            (const VerifyTask*)sc.v_tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), down_ptr, nullptr,
+            sh_down_ptr, nullptr, nullptr, sc.v_w.data_ptr<float>(), x_d, sc.out_slots.data_ptr(), nullptr, n_blocks_h,
+            nb_d);
+
+        const u32 red_waves = (u32)bsz * n_blocks_h;
+        fitq2_moe_reduce_kernel<u32, true, false><<<fitq2_pad_grid((red_waves + 7) / 8, 8), 256, 0, ctx.stream>>>(
+            sc.out_slots.data_ptr<float>(), (const u32*)sc.v_inv.data_ptr(), out.data_ptr<float>(), (u32)bsz,
+            (u32)slots_per_tok, 0u, h_out);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return;
+    }
+
     float* sh_scale_ptr = has_sh ? sc.ensure_sh_scale(opt, bsz) : nullptr;
+    sc.ensure_out(opt, slots, h_out);
 
     // 1. Rotate and quantize input (plus shared rotation & sigmoid gate if fused).
-    const u32 nb_in = k_in / 128;
     if (has_sh)
     {
         const u32 q_waves = (u32)(2 * bsz * nb_in + bsz);
@@ -1862,60 +2604,6 @@ void fitq2_moe_decode(Tensor x, Tensor selected_experts, Tensor routing_weights,
     else
     {
         quant_blocks<<<fitq2_pad_grid((x.numel() + 1023) / 1024, 8), 256, 0, ctx.stream>>>(in, x_gu);
-    }
-
-    const u32 n_blocks_i = interm / 128;
-    const u32 n_blocks_h = h_out / 128;
-    const u32 nb_d = interm / 128;
-    const auto* gate_ptr = gated ? (const Fitq2ExpertDesc*)gate_table->data_ptr() : nullptr;
-    const auto* up_ptr = (const Fitq2ExpertDesc*)up_table.data_ptr();
-    const auto* down_ptr = (const Fitq2ExpertDesc*)down_table.data_ptr();
-    const int64_t* sel_ptr = selected_experts.data_ptr<int64_t>();
-
-    // Multi-token path (bsz 2..16, E <= 512): group repeated expert picks on device so each active expert
-    // (and optional shared expert) is read once and multiplied across all matching tokens in one WMMA pass.
-    if (bsz >= 2 && num_experts <= 512)
-    {
-        const int max_tasks = std::min(bsz * top_k, num_experts) + (has_sh ? 1 : 0);
-        sc.ensure_verify(opt, max_tasks, slots);
-        fitq2_moe_group_small_kernel<<<1, 256, 0, ctx.stream>>>(
-            sel_ptr, routing_weights.data_ptr(), routing_weights.scalar_type() == at::kHalf, sh_scale_ptr,
-            (VerifyTask*)sc.v_tasks.data_ptr(), (u32*)sc.num_tiles.data_ptr(), (u32*)sc.v_tok.data_ptr(),
-            sc.v_w.data_ptr<float>(), (u32*)sc.v_inv.data_ptr(), (u32)bsz, (u32)top_k, (u32)num_experts, has_sh);
-
-        const u32 gu_grid = (u32)((gated ? 2 : 1) * max_tasks) * n_blocks_i;
-        if (gated)
-        {
-            fitq2_moe_verify_wmma_kernel<true, true><<<fitq2_pad_grid(gu_grid, 8), 256, 0, ctx.stream>>>(
-                (const VerifyTask*)sc.v_tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), gate_ptr, up_ptr,
-                sh_gate_ptr, sh_up_ptr, (const u32*)sc.v_tok.data_ptr(), nullptr, x_gu, sc.g_buf.data_ptr(),
-                sc.u_buf.data_ptr(), n_blocks_i, nb_in);
-        }
-        else
-        {
-            fitq2_moe_verify_wmma_kernel<false, true><<<fitq2_pad_grid(gu_grid, 8), 256, 0, ctx.stream>>>(
-                (const VerifyTask*)sc.v_tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), up_ptr, nullptr,
-                sh_up_ptr, nullptr, (const u32*)sc.v_tok.data_ptr(), nullptr, x_gu, sc.u_buf.data_ptr(), nullptr,
-                n_blocks_i, nb_in);
-        }
-
-        const u32 act_waves = (u32)slots * n_blocks_i;
-        fitq2_act_rot_quant_kernel<<<fitq2_pad_grid((act_waves + 7) / 8, 8), 256, 0, ctx.stream>>>(
-            (const __half*)sc.g_buf.data_ptr(), (const __half*)sc.u_buf.data_ptr(), sgn_down, sgn_sh_down, has_sh,
-            slots_per_tok, top_k, x_d, slots, interm, act_type, act_limit, gated, true, (u32)(bsz * top_k));
-
-        const u32 dn_grid = (u32)max_tasks * n_blocks_h;
-        fitq2_moe_verify_wmma_kernel<false, false><<<fitq2_pad_grid(dn_grid, 8), 256, 0, ctx.stream>>>(
-            (const VerifyTask*)sc.v_tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), down_ptr, nullptr,
-            sh_down_ptr, nullptr, nullptr, sc.v_w.data_ptr<float>(), x_d, sc.out_slots.data_ptr(), nullptr,
-            n_blocks_h, nb_d);
-
-        const u32 red_waves = (u32)bsz * n_blocks_h;
-        fitq2_moe_reduce_kernel<u32, true, false><<<fitq2_pad_grid((red_waves + 7) / 8, 8), 256, 0, ctx.stream>>>(
-            sc.out_slots.data_ptr<float>(), (const u32*)sc.v_inv.data_ptr(), out.data_ptr<float>(), (u32)bsz,
-            (u32)slots_per_tok, 0u, h_out);
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-        return;
     }
 
     // 2. Single-token device-routed gate + up WMMA (+ optional fused shared expert).
@@ -2094,6 +2782,9 @@ Fitq2GemvPlan::Fitq2GemvPlan(const Tensors& src, const Tensors& scales, const Te
     double cost[16], total = 0;
     out_features.resize(size);
     out_fp32 = out_is_fp32;
+    all_tiled_plain8 = true;
+    all_fq6 = true;
+    any_split = false;
     for (size_t j = 0; j < size; j++)
     {
         Weights w(ctx, src[j], codes[j]);
@@ -2114,13 +2805,47 @@ Fitq2GemvPlan::Fitq2GemvPlan(const Tensors& src, const Tensors& scales, const Te
         g.blocks = n / 128;
         g.split = split[j];
         g.half = !out_is_fp32[j];
+        g.tiled_plain8 = w.tiled_plain8;
+        all_tiled_plain8 &= w.tiled_plain8;
+        all_fq6 &= (w.index == 14u);
+        any_split |= split[j];
         cost[j] = double(g.blocks) * nb * (w.index == 15 ? 64 : std::max(w.code.words(), 14));
         total += cost[j];
         keep_refs.push_back(src[j]);
         keep_refs.push_back(scales[j]);
         keep_refs.push_back(signs[j]);
     }
-    const auto sched = schedule_gemv_groups(grps, cost, size, total, k, (u32)nb, 4u);
+    u32 total_blocks = 0;
+    for (size_t j = 0; j < size; j++)
+        total_blocks += grps[j].blocks;
+    u32 max_sk = 4u;
+    if (all_tiled_plain8)
+    {
+        max_sk = (total_blocks <= 4u) ? 16u : (total_blocks <= 16u ? 8u : 4u);
+        if (const char* env = std::getenv("EXL3_FITQ2_PLAIN8_MAX_SK"))
+        {
+            int v = std::atoi(env);
+            if (v > 0)
+                max_sk = (u32)v;
+        }
+    }
+    else if (all_fq6)
+    {
+        if (total_blocks >= 64u && k < 16384)
+            max_sk = 1u;
+        else if (total_blocks >= 32u)
+            max_sk = 4u;
+        else
+            max_sk = 8u;
+        if (const char* env = std::getenv("EXL3_FITQ2_FQ6_MAX_SK"))
+        {
+            int v = std::atoi(env);
+            if (v > 0)
+                max_sk = (u32)v;
+        }
+    }
+    const auto sched =
+        schedule_gemv_groups(grps, cost, size, total, k, (u32)nb, max_sk, all_tiled_plain8 || all_fq6);
     groups = (int)sched.groups;
     slots = (int)sched.slots;
 }
@@ -2138,7 +2863,9 @@ void Fitq2GemvPlan::run_into(Tensor x, const Tensors& y_list)
     auto opt = x.options();
     hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
     const bool capturing = (hipStreamIsCapturing(stream, &cap_st) == hipSuccess && cap_st != hipStreamCaptureStatusNone);
-    Planes planes_x;
+    const bool fast_p8 = all_tiled_plain8 && m <= 16;
+    const bool fast_fq6 = all_fq6 && m <= 16;
+    Planes planes_x{};
     float* parts_ptr;
     int* counts_ptr;
     Tensor cap_hi, cap_lo, cap_q8, cap_sx, cap_cb16, cap_cb8, cap_parts, cap_counts;
@@ -2167,7 +2894,6 @@ void Fitq2GemvPlan::run_into(Tensor x, const Tensors& y_list)
     }
 
     Input in{x.data_ptr(), (const u32*)sign_in_ptr, (u32)m, (u32)k, x.scalar_type() == at::kHalf};
-    quant_blocks<<<fitq2_pad_grid((x.numel() + 1023) / 1024, 8), 256, 0, stream>>>(in, planes_x);
 
     Batch batch{};
     memcpy(batch.matrices, grp_storage, num_matrices * sizeof(Grp));
@@ -2186,7 +2912,29 @@ void Fitq2GemvPlan::run_into(Tensor x, const Tensors& y_list)
     batch.parts = parts_ptr;
     batch.counts = counts_ptr;
 
-    launch_gemv_bucket(batch, m, stream);
+    quant_blocks<<<fitq2_pad_grid((x.numel() + 1023) / 1024, 8), 256, 0, stream>>>(in, planes_x);
+    if (fast_p8)
+    {
+        if (any_split)
+            fitq2_plain8_tiled_gemv_wmma_kernel<true>
+                <<<fitq2_pad_grid(batch.groups, 8), 256, 0, stream>>>(batch);
+        else
+            fitq2_plain8_tiled_gemv_wmma_kernel<false>
+                <<<fitq2_pad_grid(batch.groups, 8), 256, 0, stream>>>(batch);
+    }
+    else if (fast_fq6)
+    {
+        if (any_split)
+            fitq2_fq6_gemv_wmma_kernel<true>
+                <<<fitq2_pad_grid(batch.groups, 8), 256, 0, stream>>>(batch);
+        else
+            fitq2_fq6_gemv_wmma_kernel<false>
+                <<<fitq2_pad_grid(batch.groups, 8), 256, 0, stream>>>(batch);
+    }
+    else
+    {
+        launch_gemv_bucket(batch, m, stream);
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

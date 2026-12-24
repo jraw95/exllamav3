@@ -16,6 +16,58 @@ _HAS_GATHER = hasattr(tl, "gather")
 _QC_HAS_GATHER = tl.constexpr(_HAS_GATHER)
 _ROCM = tl.constexpr(ROCM)
 
+try:
+    from torch._C import _cuda_getCurrentRawStream as _get_raw_stream
+except ImportError:
+    def _get_raw_stream(dev_idx: int) -> int:
+        return torch.cuda.current_stream(dev_idx).cuda_stream
+
+_triton_knobs_rt = None
+
+
+def _pack_compiled_kernel(ck):
+    """Extract direct C-level launch metadata from a Triton CompiledKernel."""
+    run = ck.run
+    if (
+        hasattr(run, "launch")
+        and getattr(run, "global_scratch_size", 0) == 0
+        and getattr(run, "profile_scratch_size", 0) == 0
+    ):
+        return (
+            True,
+            run.launch,
+            run.launch_cooperative_grid,
+            ck.function,
+            ck.packed_metadata,
+            run.warp_size,
+            run.arg_annotations,
+            run.kernel_signature,
+            run,
+            ck,
+        )
+    return (False, None, False, ck.function, ck.packed_metadata, 0, None, None, run, ck)
+
+
+def _fast_launch_triton(entry, gx: int, gy: int, gz: int, stream: int, args: tuple):
+    global _triton_knobs_rt
+    knobs_rt = _triton_knobs_rt
+    if knobs_rt is None:
+        knobs_obj = getattr(triton, "knobs", None)
+        knobs_rt = _triton_knobs_rt = getattr(knobs_obj, "runtime", False)
+    enter_hook = knobs_rt.launch_enter_hook if knobs_rt else None
+    exit_hook = knobs_rt.launch_exit_hook if knobs_rt else None
+    if entry[0] and enter_hook is None and exit_hook is None:
+        entry[1](
+            entry[2], gx, gy, gz, stream, entry[3],
+            None, None, entry[4], None, None, None,
+            entry[5], entry[6], entry[7], args,
+        )
+    else:
+        entry[8](
+            gx, gy, gz, stream, entry[3], entry[4], None,
+            enter_hook, exit_hook, *args,
+        )
+
 
 def _is_power_of_2(x: int) -> bool:
     return x > 0 and (x & (x - 1)) == 0
@@ -63,7 +115,7 @@ def _paged_kv_update_kernel(
 # so a program copies BLOCK_T tokens x the whole row with one page lookup per token, instead of one small program
 # per (token, kv head). A pure copy: the cache contents are identical. _paged_kv_update_kernel stays for bc_attn,
 # which AOT-compiles it for the graph path
-@triton.jit
+@triton.jit(do_not_specialize=["num_pages_per_seq", "kv_append_len", "t_blocks"])
 def _paged_kv_update_rows_kernel(
     k,
     v,
@@ -97,21 +149,45 @@ def _paged_kv_update_rows_kernel(
         tl.store(v_cache + dst, tl.load(v + src, mask=m), mask=m)
 
 
+_kv_update_gfx1100: dict[int, bool] = {}
+_kv_update_ck_cache: dict[tuple, tuple] = {}
+
+
 def _paged_kv_update(k, v, k_cache, v_cache, block_table, cache_seqlens, num_pages_per_seq, bsz, kv_append_len,
                      n_kv_heads, page_size, head_dim):
     """Append kv_append_len new tokens per sequence to the paged cache (eager paths)"""
-    if all(t.is_contiguous() for t in (k, v, k_cache, v_cache, block_table)):
+    if k.is_contiguous() and v.is_contiguous() and k_cache.is_contiguous() and v_cache.is_contiguous() and block_table.is_contiguous():
         row = n_kv_heads * head_dim
+        dev_idx = k.device.index
+        is_1100 = _kv_update_gfx1100.get(dev_idx)
+        if is_1100 is None:
+            is_1100 = _kv_update_gfx1100[dev_idx] = (gfx_arch(k.device) == "gfx1100")
         # Tokens per program and warps: gfx1100 prefers smaller token tiles over more warps
-        block_t, warps = (4, 8) if gfx_arch(k.device) == "gfx1100" else (_KV_UPDATE_BLOCK_T, _KV_UPDATE_WARPS)
+        block_t, warps = (4, 8) if is_1100 else (_KV_UPDATE_BLOCK_T, _KV_UPDATE_WARPS)
         if kv_append_len < block_t:
-            block_t = triton.next_power_of_2(kv_append_len)
-        t_blocks = triton.cdiv(kv_append_len, block_t)
-        _paged_kv_update_rows_kernel[(bsz * t_blocks,)](
+            block_t = 1 << (kv_append_len - 1).bit_length() if kv_append_len > 1 else 1
+        t_blocks = (kv_append_len + block_t - 1) // block_t
+        block_w = min(1024, 1 << (row - 1).bit_length() if row > 1 else 1)
+        gx = bsz * t_blocks
+        kv_args = (
             k, v, k_cache, v_cache, block_table, cache_seqlens, num_pages_per_seq, kv_append_len, t_blocks,
-            row, page_size, block_t, min(1024, triton.next_power_of_2(row)),
-            num_warps=warps,
+            row, page_size, block_t, block_w,
         )
+        if ((k.data_ptr() | v.data_ptr() | k_cache.data_ptr() | v_cache.data_ptr() |
+             block_table.data_ptr() | cache_seqlens.data_ptr()) & 15) == 0:
+            ck_key = (
+                dev_idx, row, page_size, block_t, block_w, warps,
+                k.dtype, v.dtype, k_cache.dtype, v_cache.dtype, block_table.dtype, cache_seqlens.dtype,
+            )
+            ck_entry = _kv_update_ck_cache.get(ck_key)
+            if ck_entry is not None:
+                _fast_launch_triton(ck_entry, gx, 1, 1, _get_raw_stream(dev_idx), kv_args)
+                return
+            ck = _paged_kv_update_rows_kernel[(gx,)](*kv_args, num_warps=warps)
+            if ck is not None and hasattr(ck, "run"):
+                _kv_update_ck_cache[ck_key] = _pack_compiled_kernel(ck)
+            return
+        _paged_kv_update_rows_kernel[(gx,)](*kv_args, num_warps=warps)
     else:
         update_block_d = triton.next_power_of_2(head_dim)
         _paged_kv_update_kernel[(bsz * kv_append_len, n_kv_heads, triton.cdiv(head_dim, update_block_d))](
@@ -1379,7 +1455,7 @@ def _decode_split_body(
 
 # The decode kernels as the graph paths launch them (bc_attn, bc_shared_kv: compiled from an explicit signature,
 # arguments by position, sinks last), and the per-query variants taking a relative bias table and per-query sinks
-@triton.jit
+@triton.jit(do_not_specialize=["num_pages_per_seq", "num_splits"])
 def _paged_attn_decode_split_kernel(
     q,
     k_cache,
@@ -1420,7 +1496,7 @@ def _paged_attn_decode_split_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_pages_per_seq", "num_splits"])
 def _paged_attn_decode_split_kernel_pq(
     q,
     k_cache,
@@ -1572,7 +1648,7 @@ def _decode_combine_body(
     tl.store(out + out_base[:, None] + offs_d[None, :], out_tile, mask=out_mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_splits"])
 def _paged_attn_decode_combine_kernel(
     partial_o,
     partial_ml,
@@ -1598,7 +1674,7 @@ def _paged_attn_decode_combine_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_splits"])
 def _paged_attn_decode_combine_kernel_pq(
     partial_o,
     partial_ml,
@@ -1654,6 +1730,31 @@ def combine_subtiles(block_rows: int, hd_pad: int) -> tuple[int, int]:
 
 
 _decode_sm_count = {}
+_decode_cfg_cache: dict[tuple, tuple[int, int, int]] = {}
+_decode_split_ck_cache: dict[tuple, tuple] = {}
+_decode_combine_ck_cache: dict[tuple, tuple] = {}
+_decode_scratch_cache: dict[int, tuple[int, torch.Tensor, torch.Tensor]] = {}
+_DECODE_SCRATCH_MAX_PO = 4 * 1024 * 1024   # 16 MiB float32 cap
+_DECODE_SCRATCH_MAX_ML = 256 * 1024        # 1 MiB float32 cap
+
+
+def _get_decode_partials(device: torch.device, dev_idx: int, n_po: int, n_ml: int) -> tuple[torch.Tensor, torch.Tensor]:
+    if n_po <= _DECODE_SCRATCH_MAX_PO and n_ml <= _DECODE_SCRATCH_MAX_ML:
+        gen = g_tensor_cache.gen
+        cached = _decode_scratch_cache.get(dev_idx)
+        if cached is not None and cached[0] == gen and cached[1].numel() >= n_po and cached[2].numel() >= n_ml:
+            return cached[1][:n_po], cached[2][:n_ml]
+        po_cap = min(_DECODE_SCRATCH_MAX_PO, max(1 << 20, 1 << (n_po - 1).bit_length() if n_po > 1 else 1))
+        ml_cap = min(_DECODE_SCRATCH_MAX_ML, max(1 << 16, 1 << (n_ml - 1).bit_length() if n_ml > 1 else 1))
+        po_buf = g_tensor_cache.get_scratch(device, po_cap, torch.float32, "paged_dec_po", 1, 1)
+        ml_buf = g_tensor_cache.get_scratch(device, ml_cap, torch.float32, "paged_dec_ml", 1, 1)
+        _decode_scratch_cache[dev_idx] = (gen, po_buf, ml_buf)
+        return po_buf[:n_po], ml_buf[:n_ml]
+    return (
+        torch.empty(n_po, dtype = torch.float32, device = device),
+        torch.empty(n_ml, dtype = torch.float32, device = device),
+    )
+
 
 def paged_attn_triton_decode(
     q: torch.Tensor,
@@ -1683,14 +1784,20 @@ def paged_attn_triton_decode(
     """Flash-decoding paged attention for short queries: the kv sequence is split across
     programs (sized from the block table, so no host sync on cache_seqlens) and reduced in a
     second pass. GQA sibling q heads share K/V tiles within a program."""
-    _check_tensor("q", q)
-    _check_tensor("block_table", block_table, None)
-    _check_tensor("cache_seqlens", cache_seqlens, None)
+    q_dev = q.device
+    if not (q.is_cuda and q.dtype == torch.float16 and q.is_contiguous()):
+        _check_tensor("q", q)
+    if not (block_table.is_cuda and block_table.is_contiguous()):
+        _check_tensor("block_table", block_table, None)
+    if not (cache_seqlens.is_cuda and cache_seqlens.is_contiguous()):
+        _check_tensor("cache_seqlens", cache_seqlens, None)
 
     bsz, q_len, n_q_heads, head_dim = q.shape
     if qc is None:
-        _check_tensor("k_cache", k_cache)
-        _check_tensor("v_cache", v_cache)
+        if not (k_cache.is_cuda and k_cache.dtype == torch.float16 and k_cache.is_contiguous()):
+            _check_tensor("k_cache", k_cache)
+        if not (v_cache.is_cuda and v_cache.dtype == torch.float16 and v_cache.is_contiguous()):
+            _check_tensor("v_cache", v_cache)
         if q.ndim != 4 or k_cache.ndim != 4 or v_cache.ndim != 4:
             raise ValueError("q, k_cache and v_cache must be rank-4 tensors")
         _, page_size, n_kv_heads, cache_dim = k_cache.shape
@@ -1701,7 +1808,7 @@ def paged_attn_triton_decode(
     else:
         page_size = k_cache.shape[1]
         n_kv_heads = n_kv_heads_override
-    if not _same_device(q, k_cache, v_cache, block_table, cache_seqlens):
+    if not (k_cache.device == q_dev and v_cache.device == q_dev and block_table.device == q_dev and cache_seqlens.device == q_dev):
         raise ValueError("q, caches, block_table and cache_seqlens must be on the same CUDA device")
     if n_q_heads % n_kv_heads != 0:
         raise ValueError("n_q_heads must be divisible by n_kv_heads")
@@ -1709,7 +1816,7 @@ def paged_attn_triton_decode(
         raise ValueError("paged_attn_triton_decode supports head_dim <= 512")
     if qc is not None and head_dim % 32 != 0:
         raise ValueError("quantized caches need head_dim to be a multiple of 32")
-    hd_pad = triton.next_power_of_2(head_dim)   # tile width; non-power-of-two dims are zero-padded
+    hd_pad = 1 << (head_dim - 1).bit_length() if head_dim > 1 else 1
     if q_len > 16:
         raise ValueError("paged_attn_triton_decode supports q_len <= 16")
 
@@ -1717,9 +1824,11 @@ def paged_attn_triton_decode(
     if k is not None or v is not None:
         if k is None or v is None:
             raise ValueError("k and v must be provided together")
-        _check_tensor("k", k)
-        _check_tensor("v", v)
-        if k.shape[:1] != (bsz,) or k.shape[2:] != (n_kv_heads, head_dim):
+        if not (k.is_cuda and k.dtype == torch.float16 and k.is_contiguous()):
+            _check_tensor("k", k)
+        if not (v.is_cuda and v.dtype == torch.float16 and v.is_contiguous()):
+            _check_tensor("v", v)
+        if k.shape[0] != bsz or k.shape[2] != n_kv_heads or k.shape[3] != head_dim:
             raise ValueError("k/v shape must be [batch, seqlen_new, kv_heads, head_dim]")
         kv_append_len = k.shape[1]
 
@@ -1728,36 +1837,47 @@ def paged_attn_triton_decode(
 
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(head_dim)
-    window_left, window_right = _normalize_window(window_size)
-    allow_factored = (q_len == 1) or _HAS_GATHER
-    sinks, has_sinks, sink_rows, rel, rel_bank, rel_extent, d_rel = _prep_per_query(
-        sinks, rel_bias, q, allow_factored = allow_factored, want_rev = True,
-    )
-    per_query = sink_rows or rel_extent > 0
-    d_rel_pad = max(16, triton.next_power_of_2(d_rel)) if d_rel > 0 else 16
-    split_kernel = _paged_attn_decode_split_kernel_pq if per_query else _paged_attn_decode_split_kernel
+    scale_f = float(softmax_scale)
+    softcap_f = float(softcap or 0.0)
+    causal_b = bool(causal)
+    if window_size is None:
+        window_left, window_right = -1, -1
+    elif type(window_size) is int:
+        window_left, window_right = (-1, -1) if window_size < 0 else (window_size, 0)
+    else:
+        window_left, window_right = _normalize_window(window_size)
+
+    if sinks is None and rel_bias is None:
+        sinks = q
+        has_sinks = False
+        sink_rows = False
+        rel = q
+        rel_bank = q
+        rel_extent = 0
+        d_rel = 0
+        per_query = False
+        d_rel_pad = 16
+        split_kernel = _paged_attn_decode_split_kernel
+    else:
+        allow_factored = (q_len == 1) or _HAS_GATHER
+        sinks, has_sinks, sink_rows, rel, rel_bank, rel_extent, d_rel = _prep_per_query(
+            sinks, rel_bias, q, allow_factored = allow_factored, want_rev = True,
+        )
+        per_query = sink_rows or rel_extent > 0
+        d_rel_pad = max(16, triton.next_power_of_2(d_rel)) if d_rel > 0 else 16
+        split_kernel = _paged_attn_decode_split_kernel_pq if per_query else _paged_attn_decode_split_kernel
 
     if qc is not None:
         k_scales, v_scales, qck, qcv = qc
-        h32 = _get_h32(q.device)
+        h32 = _get_h32(q_dev)
     else:
         k_scales, v_scales, qck, qcv = q, q, 0, 0
         h32 = q
 
-    # K + V tiles in smem across num_stages; on small-smem devices the ladder halves the kv tile. Tile and
-    # launch shape per backend / architecture (util/backend.py) unless the caller sets them
-    cfg_block_n, cfg_warps, cfg_stages = attn_decode_config(q.device, hd_pad)
-    if d_rel > 0 and q_len > 1 and not ROCM:
-        # Multi-query factored bias gathers a (BLOCK_ROWS, T_W) fp16 slab: 8 warps / 1 stage avoids spills
-        cfg_warps, cfg_stages = 8, 1
-    if num_warps is None:
-        num_warps = cfg_warps
-    if num_stages is None:
-        num_stages = cfg_stages
-    candidates = halving_ladder(cfg_block_n) if block_n is None else [block_n]
-
     group_size = n_q_heads // n_kv_heads
-    block_rows, h_blocks = decode_row_layout(q_len, group_size, hd_pad)
+    rows_total = q_len * group_size
+    block_rows = max(16, min(32, 1 << (rows_total - 1).bit_length() if rows_total > 1 else 1))
+    h_blocks = (rows_total + block_rows - 1) // block_rows
     num_pages_per_seq = block_table.shape[1]
 
     # Upper bound on kv length: caller-provided hint, else from the block table shape
@@ -1765,67 +1885,190 @@ def paged_attn_triton_decode(
     # the table is allocated much larger than the live sequence
     max_k_len = num_pages_per_seq * page_size + kv_append_len
     if max_kv_len is not None:
-        max_k_len = min(max_k_len, max_kv_len + kv_append_len)
+        cand_len = max_kv_len + kv_append_len
+        if cand_len < max_k_len:
+            max_k_len = cand_len
 
     programs = bsz * n_kv_heads * h_blocks
-    dev = q.device.index
-    if dev not in _decode_sm_count:
-        _decode_sm_count[dev] = torch.cuda.get_device_properties(q.device).multi_processor_count
-    target = 2 * _decode_sm_count[dev]
+    dev = q_dev.index
+    sm_cnt = _decode_sm_count.get(dev)
+    if sm_cnt is None:
+        sm_cnt = _decode_sm_count[dev] = torch.cuda.get_device_properties(q_dev).multi_processor_count
+    target = 2 * sm_cnt
 
-    def prepare(block_n):
-        """Split count, partial buffers and the split kernel's argument list for one kv tile."""
-        splits = num_splits
-        if splits is None:
-            splits = max(1, min(target // programs, triton.cdiv(max_k_len, 1 * block_n), 128))
-        split_len = triton.cdiv(triton.cdiv(max_k_len, splits), block_n) * block_n
-        if splits > 1:
-            partial_o = torch.empty(programs * splits * block_rows * hd_pad, dtype = torch.float32, device = q.device)
-            partial_ml = torch.empty(programs * splits * block_rows * 2, dtype = torch.float32, device = q.device)
+    cfg_key = (
+        dev, head_dim, hd_pad, qck, qcv, q_len, block_rows, h_blocks, causal_b,
+        window_left >= 0, window_right >= 0, has_sinks, num_warps, num_stages, block_n,
+        sink_rows, rel_extent, d_rel, d_rel_pad,
+    )
+    cfg = _decode_cfg_cache.get(cfg_key)
+
+    cur_dev = torch.cuda.current_device()
+    need_dev_switch = (cur_dev != dev)
+    if need_dev_switch:
+        prev_dev = torch.cuda._exchange_device(dev)
+    try:
+        if cfg is None:
+            cfg_block_n, cfg_warps, cfg_stages = attn_decode_config(q_dev, hd_pad)
+            if d_rel > 0 and q_len > 1 and not ROCM:
+                cfg_warps, cfg_stages = 8, 1
+            eff_warps = cfg_warps if num_warps is None else num_warps
+            eff_stages = cfg_stages if num_stages is None else num_stages
+            candidates = halving_ladder(cfg_block_n) if block_n is None else [block_n]
+
+            def _probe_args(bn):
+                sp = num_splits
+                if sp is None:
+                    sp = max(1, min(target // programs, (max_k_len + bn - 1) // bn, 128))
+                sl = (((max_k_len + sp - 1) // sp) + bn - 1) // bn * bn
+                if sp > 1:
+                    po, pml = _get_decode_partials(q_dev, dev, programs * sp * block_rows * hd_pad, programs * sp * block_rows * 2)
+                else:
+                    po, pml = q, q
+                tw = triton.next_power_of_2(bn + max(q_len - 1, 0)) if (d_rel > 0 and q_len > 1) else 16
+                return (
+                    q, k_cache, v_cache, block_table, cache_seqlens, out, po, pml,
+                    k_scales, v_scales, h32,
+                    sl, num_pages_per_seq, sp, sinks,
+                ) + ((rel, rel_bank) if per_query else ()) + (
+                    qck, qcv, q_len, kv_append_len, n_q_heads, n_kv_heads,
+                    page_size, head_dim, hd_pad, scale_f,
+                    causal_b, window_left, window_right, softcap_f,
+                    sp == 1, has_sinks, block_rows, bn,
+                ) + ((sink_rows, rel_extent, d_rel, d_rel_pad, tw) if per_query else ())
+
+            pick_key = (head_dim, hd_pad, qck, qcv, q_len, block_rows, h_blocks, causal_b, window_left >= 0,
+                        window_right >= 0, has_sinks, eff_warps, eff_stages, candidates[0]) + \
+                       ((sink_rows, rel_extent, d_rel, d_rel_pad) if per_query else ())
+            eff_block_n = pick_config(
+                q_dev, "paged_attn_decode", pick_key, candidates,
+                lambda bn: shared_bytes(split_kernel, _probe_args(bn),
+                                        num_warps = eff_warps, num_stages = eff_stages))
+            cfg = _decode_cfg_cache[cfg_key] = (eff_block_n, eff_warps, eff_stages)
         else:
-            partial_o = q   # unused
-            partial_ml = q  # unused
-        t_w = triton.next_power_of_2(block_n + max(q_len - 1, 0)) if (d_rel > 0 and q_len > 1) else 16
-        args = (
-            q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml,
-            k_scales, v_scales, h32,
-            split_len, num_pages_per_seq, splits, sinks,
-        ) + ((rel, rel_bank) if per_query else ()) + (
-            qck, qcv, q_len, kv_append_len, n_q_heads, n_kv_heads,
-            page_size, head_dim, hd_pad, float(softmax_scale),
-            bool(causal), int(window_left), int(window_right), float(softcap or 0.0),
-            splits == 1, has_sinks, block_rows, block_n,
-        ) + ((sink_rows, rel_extent, d_rel, d_rel_pad, t_w) if per_query else ())
-        return args, splits, partial_o, partial_ml
-
-    with torch.cuda.device(q.device):
-        pick_key = (head_dim, hd_pad, qck, qcv, q_len, block_rows, h_blocks, bool(causal), window_left >= 0,
-                    window_right >= 0, has_sinks, num_warps, num_stages, candidates[0]) + \
-                   ((sink_rows, rel_extent, d_rel, d_rel_pad) if per_query else ())
-        block_n = pick_config(
-            q.device, "paged_attn_decode", pick_key, candidates,
-            lambda bn: shared_bytes(split_kernel, prepare(bn)[0],
-                                    num_warps = num_warps, num_stages = num_stages))
-        args, num_splits, partial_o, partial_ml = prepare(block_n)
+            eff_block_n, eff_warps, eff_stages = cfg
 
         if k is not None and kv_append_len:
             _paged_kv_update(k, v, k_cache, v_cache, block_table, cache_seqlens, num_pages_per_seq, bsz, kv_append_len,
                              n_kv_heads, page_size, head_dim)
 
-        split_kernel[(programs, num_splits)](
-            *args, num_warps = num_warps, num_stages = num_stages,
-        )
-
-        if num_splits > 1:
-            rows_sub, d_sub = combine_subtiles(block_rows, hd_pad)
-            combine_kernel = _paged_attn_decode_combine_kernel_pq if sink_rows else _paged_attn_decode_combine_kernel
-            r_subs = triton.cdiv(min(block_rows, q_len * group_size), rows_sub) if h_blocks == 1 else (block_rows // rows_sub)
-            combine_kernel[(programs, r_subs * (hd_pad // d_sub))](
-                partial_o, partial_ml, out, h32,
-                num_splits, sinks, qcv, has_sinks, q_len, n_q_heads, n_kv_heads, head_dim, hd_pad, head_dim,
-                block_rows, rows_sub, d_sub, *((True, out, False) if sink_rows else ()),
-                num_warps=4, num_stages=1,
+        splits = num_splits
+        if splits is None:
+            splits = max(1, min(target // programs, (max_k_len + eff_block_n - 1) // eff_block_n, 128))
+        split_len = (((max_k_len + splits - 1) // splits) + eff_block_n - 1) // eff_block_n * eff_block_n
+        is_final = (splits == 1)
+        if not is_final:
+            partial_o, partial_ml = _get_decode_partials(
+                q_dev, dev,
+                programs * splits * block_rows * hd_pad,
+                programs * splits * block_rows * 2,
             )
+        else:
+            partial_o = q
+            partial_ml = q
+
+        if not per_query:
+            split_args = (
+                q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml,
+                k_scales, v_scales, h32,
+                split_len, num_pages_per_seq, splits, sinks,
+                qck, qcv, q_len, kv_append_len, n_q_heads, n_kv_heads,
+                page_size, head_dim, hd_pad, scale_f,
+                causal_b, window_left, window_right, softcap_f,
+                is_final, has_sinks, block_rows, eff_block_n,
+            )
+            ptr_or = (
+                q.data_ptr() | k_cache.data_ptr() | v_cache.data_ptr() | block_table.data_ptr() |
+                cache_seqlens.data_ptr() | out.data_ptr() | partial_o.data_ptr() | partial_ml.data_ptr() |
+                k_scales.data_ptr() | v_scales.data_ptr() | h32.data_ptr() | sinks.data_ptr()
+            )
+            pq_key = ()
+        else:
+            t_w = triton.next_power_of_2(eff_block_n + max(q_len - 1, 0)) if (d_rel > 0 and q_len > 1) else 16
+            split_args = (
+                q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml,
+                k_scales, v_scales, h32,
+                split_len, num_pages_per_seq, splits, sinks, rel, rel_bank,
+                qck, qcv, q_len, kv_append_len, n_q_heads, n_kv_heads,
+                page_size, head_dim, hd_pad, scale_f,
+                causal_b, window_left, window_right, softcap_f,
+                is_final, has_sinks, block_rows, eff_block_n,
+                sink_rows, rel_extent, d_rel, d_rel_pad, t_w,
+            )
+            ptr_or = (
+                q.data_ptr() | k_cache.data_ptr() | v_cache.data_ptr() | block_table.data_ptr() |
+                cache_seqlens.data_ptr() | out.data_ptr() | partial_o.data_ptr() | partial_ml.data_ptr() |
+                k_scales.data_ptr() | v_scales.data_ptr() | h32.data_ptr() | sinks.data_ptr() |
+                rel.data_ptr() | rel_bank.data_ptr()
+            )
+            pq_key = (rel.dtype, rel_bank.dtype, sink_rows, rel_extent, d_rel, d_rel_pad, t_w)
+
+        raw_stream = _get_raw_stream(dev)
+        if (ptr_or & 15) == 0:
+            split_spec = 1 if split_len == 1 else (16 if (split_len & 15) == 0 else 0)
+            split_ck_key = (
+                dev, per_query, split_spec, eff_warps, eff_stages,
+                q.dtype, k_cache.dtype, v_cache.dtype, block_table.dtype, cache_seqlens.dtype,
+                out.dtype, partial_o.dtype, partial_ml.dtype, k_scales.dtype, v_scales.dtype,
+                h32.dtype, sinks.dtype,
+                qck, qcv, q_len, kv_append_len, n_q_heads, n_kv_heads,
+                page_size, head_dim, hd_pad, scale_f,
+                causal_b, window_left, window_right, softcap_f,
+                is_final, has_sinks, block_rows, eff_block_n,
+                pq_key,
+            )
+            ck_entry = _decode_split_ck_cache.get(split_ck_key)
+            if ck_entry is not None:
+                _fast_launch_triton(ck_entry, programs, splits, 1, raw_stream, split_args)
+            else:
+                ck = split_kernel[(programs, splits)](
+                    *split_args, num_warps = eff_warps, num_stages = eff_stages,
+                )
+                if ck is not None and hasattr(ck, "run"):
+                    _decode_split_ck_cache[split_ck_key] = _pack_compiled_kernel(ck)
+        else:
+            split_kernel[(programs, splits)](
+                *split_args, num_warps = eff_warps, num_stages = eff_stages,
+            )
+
+        if not is_final:
+            rows_sub, d_sub = combine_subtiles(block_rows, hd_pad)
+            r_subs = ((min(block_rows, rows_total) + rows_sub - 1) // rows_sub) if h_blocks == 1 else (block_rows // rows_sub)
+            comb_gy = r_subs * (hd_pad // d_sub)
+            if not sink_rows:
+                combine_kernel = _paged_attn_decode_combine_kernel
+                comb_args = (
+                    partial_o, partial_ml, out, h32,
+                    splits, sinks, qcv, has_sinks, q_len, n_q_heads, n_kv_heads, head_dim, hd_pad, head_dim,
+                    block_rows, rows_sub, d_sub,
+                )
+            else:
+                combine_kernel = _paged_attn_decode_combine_kernel_pq
+                comb_args = (
+                    partial_o, partial_ml, out, h32,
+                    splits, sinks, qcv, has_sinks, q_len, n_q_heads, n_kv_heads, head_dim, hd_pad, head_dim,
+                    block_rows, rows_sub, d_sub, True, out, False,
+                )
+            comb_ptr_or = partial_o.data_ptr() | partial_ml.data_ptr() | out.data_ptr() | h32.data_ptr() | sinks.data_ptr()
+            if (comb_ptr_or & 15) == 0:
+                comb_ck_key = (
+                    dev, sink_rows,
+                    partial_o.dtype, partial_ml.dtype, out.dtype, h32.dtype, sinks.dtype,
+                    qcv, has_sinks, q_len, n_q_heads, n_kv_heads, head_dim, hd_pad,
+                    block_rows, rows_sub, d_sub,
+                )
+                comb_entry = _decode_combine_ck_cache.get(comb_ck_key)
+                if comb_entry is not None:
+                    _fast_launch_triton(comb_entry, programs, comb_gy, 1, raw_stream, comb_args)
+                else:
+                    ck = combine_kernel[(programs, comb_gy)](*comb_args, num_warps = 4, num_stages = 1)
+                    if ck is not None and hasattr(ck, "run"):
+                        _decode_combine_ck_cache[comb_ck_key] = _pack_compiled_kernel(ck)
+            else:
+                combine_kernel[(programs, comb_gy)](*comb_args, num_warps = 4, num_stages = 1)
+    finally:
+        if need_dev_switch:
+            torch.cuda._maybe_exchange_device(prev_dev)
     return out
 
 

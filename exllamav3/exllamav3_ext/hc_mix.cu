@@ -1328,6 +1328,22 @@ static int* gr_get_fused_barrier(int device)
     }
     return ptrs[device];
 }
+
+static float* gr_get_dots_split_buf(int device, size_t need_elems)
+{
+    static std::mutex mu;
+    static float* ptrs[GR_MAX_DEVICES] = {};
+    static size_t caps[GR_MAX_DEVICES] = {};
+    std::lock_guard<std::mutex> lk(mu);
+    if (caps[device] < need_elems)
+    {
+        if (ptrs[device]) cudaFree(ptrs[device]);
+        size_t alloc_elems = std::max(need_elems, (size_t) (16 * 520 * 4));
+        cuda_check(cudaMalloc(&ptrs[device], alloc_elems * sizeof(float)));
+        caps[device] = alloc_elems;
+    }
+    return ptrs[device];
+}
 #endif
 
 #if !defined(USE_ROCM)
@@ -2587,6 +2603,126 @@ void gr_mix
         gr_finalize_kernel<4, false><<<grid_c, NUM_THREADS, smem, stream>>>(ARGS);
     #undef ARGS
     cuda_check(cudaPeekAtLastError());
+}
+
+bool gr_mix_fp16_pk
+(
+    at::Tensor streams,
+    const c10::optional<at::Tensor>& wstreams,
+    const at::Tensor& fn_pk,
+    const at::Tensor& upt_pk,
+    const at::Tensor& w,
+    double rms_eps,
+    int64_t LR_arg,
+    int64_t M_arg,
+    at::Tensor dots,
+    c10::optional<at::Tensor> post,
+    at::Tensor mixed,
+    const c10::optional<at::Tensor>& y_prev,
+    const c10::optional<at::Tensor>& post_prev
+)
+{
+#if defined(USE_ROCM)
+    if (!gr_rocm_fp16_pk_enabled()) return false;
+
+    const at::cuda::OptionalCUDAGuard device_guard(streams.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK_DTYPE(streams, kFloat);
+    TORCH_CHECK_DTYPE(fn_pk, kHalf);
+    TORCH_CHECK_DTYPE(upt_pk, kHalf);
+    TORCH_CHECK_DTYPE(w, kHalf);
+    TORCH_CHECK_DTYPE(dots, kFloat);
+    TORCH_CHECK(streams.is_contiguous() && fn_pk.is_contiguous() && upt_pk.is_contiguous() &&
+                w.is_contiguous() && dots.is_contiguous() && mixed.is_contiguous(),
+                "gr_mix_fp16_pk: contiguous inputs required");
+
+    const int R = (int) streams.size(0);
+    const int H = (int) streams.size(1);
+    const int D = (int) streams.size(2);
+    const int LR = (int) LR_arg;
+    const int M = (int) M_arg;
+    if (!R) return true;
+    if (R < 2 || R > 16 || H != 4 || D < 64 || (D & 63) != 0 || LR < 16 || (LR & 15) != 0)
+        return false;
+    if ((size_t) R * (LR + 8) > 4224) return false;
+
+    TORCH_CHECK(M == LR + (post ? H : 0), "gr_mix_fp16_pk: M must be LR (+ H with post)");
+    const int M_pad = (M + 15) & ~15;
+    const int n_full = M_pad >> 4;
+    TORCH_CHECK(fn_pk.numel() == (int64_t) M_pad * H * D, "gr_mix_fp16_pk: fn_pk numel");
+    TORCH_CHECK(upt_pk.numel() == (int64_t) H * D * LR, "gr_mix_fp16_pk: upt_pk numel");
+    TORCH_CHECK(w.numel() == (int64_t) H * D, "gr_mix_fp16_pk: w numel");
+    TORCH_CHECK(dots.size(0) == R && dots.size(1) == M + 1 && dots.size(2) == H, "gr_mix_fp16_pk: dots shape");
+    TORCH_CHECK(mixed.size(0) == R && mixed.size(1) == D, "gr_mix_fp16_pk: mixed shape");
+    TORCH_CHECK(mixed.dtype() == at::kHalf || mixed.dtype() == at::kFloat, "gr_mix_fp16_pk: mixed dtype");
+    if (post)
+    {
+        TORCH_CHECK_DTYPE(post.value(), kFloat);
+        TORCH_CHECK(post->is_contiguous() && post->size(0) == R && post->size(1) == H, "gr_mix_fp16_pk: post shape");
+    }
+    TORCH_CHECK(y_prev.has_value() == post_prev.has_value(), "gr_mix_fp16_pk: y_prev and post_prev must be passed together");
+    TORCH_CHECK(!(wstreams && y_prev), "gr_mix_fp16_pk: wstreams cannot be combined with folded y_prev");
+
+    const float* ws_p = nullptr;
+    if (wstreams)
+    {
+        TORCH_CHECK_DTYPE(wstreams.value(), kFloat);
+        TORCH_CHECK(wstreams.value().is_contiguous() && wstreams.value().sizes() == streams.sizes(), "gr_mix_fp16_pk: wstreams shape");
+        ws_p = (const float*) wstreams.value().data_ptr();
+    }
+    const void* yp_p = nullptr;
+    const float* pp_p = nullptr;
+    bool yp_half = false;
+    if (y_prev)
+    {
+        TORCH_CHECK_FLOAT_HALF(y_prev.value());
+        TORCH_CHECK_DTYPE(post_prev.value(), kFloat);
+        TORCH_CHECK(y_prev->is_contiguous() && post_prev->is_contiguous(), "gr_mix_fp16_pk: contiguous y_prev/post_prev required");
+        TORCH_CHECK(y_prev->size(0) == R && y_prev->size(-1) == D && y_prev->numel() == (int64_t) R * D, "gr_mix_fp16_pk: y_prev shape");
+        TORCH_CHECK(post_prev->size(0) == R && post_prev->numel() == (int64_t) R * H, "gr_mix_fp16_pk: post_prev shape");
+        TORCH_CHECK(!post || post->data_ptr() != post_prev->data_ptr(), "gr_mix_fp16_pk: post and post_prev must not alias");
+        TORCH_CHECK(mixed.data_ptr() != y_prev->data_ptr(), "gr_mix_fp16_pk: mixed and y_prev must not alias");
+        yp_p = y_prev->data_ptr();
+        pp_p = (const float*) post_prev->data_ptr();
+        yp_half = y_prev->dtype() == at::kHalf;
+    }
+
+    const int dev = streams.device().index();
+    int num_cus = 0;
+    if (!gr_rocm_fused_device_info(dev, &num_cus)) return false;
+
+    half* norm_p = gr_get_norm_buf(dev, (size_t) R * 4 * D);
+    float* dots_split_p = gr_get_dots_split_buf(dev, (size_t) R * (M + 1) * 4);
+    int* barrier_p = gr_get_fused_barrier(dev);
+
+    return gr_mix_fused_fp16_pk_rocm_try(
+        dev,
+        (float*) streams.data_ptr(),
+        ws_p,
+        (const half*) fn_pk.data_ptr(),
+        (const half*) upt_pk.data_ptr(),
+        (const half*) w.data_ptr(),
+        yp_p,
+        pp_p,
+        yp_half,
+        yp_p != nullptr,
+        (float*) dots.data_ptr(),
+        dots_split_p,
+        post ? (float*) post.value().data_ptr() : nullptr,
+        mixed.data_ptr(),
+        mixed.dtype() == at::kHalf,
+        M, n_full, D, LR, R,
+        (float) rms_eps,
+        norm_p, barrier_p,
+        stream
+    );
+#else
+    (void) streams; (void) wstreams; (void) fn_pk; (void) upt_pk;
+    (void) w; (void) rms_eps; (void) LR_arg; (void) M_arg;
+    (void) dots; (void) post; (void) mixed; (void) y_prev; (void) post_prev;
+    return false;
+#endif
 }
 
 // ----------------------------------------------------------------------------

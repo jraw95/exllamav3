@@ -116,6 +116,24 @@ void gr_mix
     const c10::optional<at::Tensor>& post_prev = c10::nullopt
 );
 
+// Native RDNA4 (gfx12) pre-packed FP16 WMMA GatedResidual decode mix (R = 2..16); returns false when unsupported so caller falls back to gr_mix
+bool gr_mix_fp16_pk
+(
+    at::Tensor streams,
+    const c10::optional<at::Tensor>& wstreams,
+    const at::Tensor& fn_pk,
+    const at::Tensor& upt_pk,
+    const at::Tensor& w,
+    double rms_eps,
+    int64_t LR,
+    int64_t M,
+    at::Tensor dots,
+    c10::optional<at::Tensor> post,
+    at::Tensor mixed,
+    const c10::optional<at::Tensor>& y_prev = c10::nullopt,
+    const c10::optional<at::Tensor>& post_prev = c10::nullopt
+);
+
 // Tiled deterministic GatedResidual mix for prefill row counts (hc_mix_tiled.cu)
 
 int gr_mix_tiled_slices(int R, int D, int Mpad);

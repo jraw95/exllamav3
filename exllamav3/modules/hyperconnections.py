@@ -23,6 +23,23 @@ _gr_mix_tiled_enable = os.environ.get("EXL3_GR_MIX_TILED", "1") != "0"
 # 0 forces the deterministic int8 gr_mix_tiled path even on single GPU
 _gr_mix_fast_enable = os.environ.get("EXL3_GR_MIX_FAST", "1") != "0"
 
+# ROCm gfx12 pre-packed FP16 WMMA decode path for GatedResidual (ext.gr_mix_fp16_pk); 0 falls back to ext.gr_mix
+_gr_rocm_fp16_pk_enable = ROCM and os.environ.get("EXL3_GR_ROCM_FP16_PK", "1") != "0"
+_gfx12_cache: dict[int, bool] = {}
+
+
+def _is_rocm_gfx12(dev: torch.device) -> bool:
+    if not ROCM or dev.type != "cuda":
+        return False
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    res = _gfx12_cache.get(idx)
+    if res is None:
+        prop = torch.cuda.get_device_properties(idx)
+        arch = getattr(prop, "gcnArchName", "") or ""
+        res = arch.startswith("gfx12")
+        _gfx12_cache[idx] = res
+    return res
+
 # Row slab size for bounding GatedResidual tiled/cuBLAS prefill scratch on long chunks; 0 disables
 _gr_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 
@@ -552,6 +569,9 @@ class GatedResidual(Module):
         self.next_site = None       # GatedResidual whose mix follows this site's apply_ (link_sites)
         self._ws_cache = None       # cached decode-class workspace views from g_tensor_cache
         self._xw_cache = None       # cached decode-class weighted stream view from g_tensor_cache
+        self._fn_pk = None          # pre-packed FP16 WMMA fn tiles (M_pad = ceil16(M)) for ROCm gfx12 gr_mix_fp16_pk
+        self._upt_pk = None         # pre-packed FP16 WMMA up tiles for ROCm gfx12 gr_mix_fp16_pk
+        self._fp16_pk_checked = False
 
     @staticmethod
     def _load_proj_weight(config: Config, key_prefix: str, device: torch.device | str) -> torch.Tensor:
@@ -633,6 +653,68 @@ class GatedResidual(Module):
             # Every inference consumer reads proj_h directly or the repacked up (the tiled path
             # derives its int8 tables per call, _tiled_tables): release the checkpoint-layout up
             self.up_h = None
+        self._fn_pk = self._upt_pk = None
+        self._fp16_pk_checked = False
+
+    def _ensure_rocm_fp16_pk_weights(self, dev: torch.device) -> bool:
+        """Lazily build pre-packed exact FP16 WMMA weights once on GPU for ROCm gfx12 gr_mix_fp16_pk."""
+        if self._fn_pk is not None:
+            return True
+        if self._fp16_pk_checked:
+            return False
+        if (
+            not _gr_rocm_fp16_pk_enable
+            or not hasattr(ext, "gr_mix_fp16_pk")
+            or not _is_rocm_gfx12(dev)
+            or self.hc_mult != 4
+            or self.hidden_size < 64 or (self.hidden_size % 64) != 0
+            or self.rank < 16 or (self.rank % 16) != 0
+            or self.proj_h is None or self.upx_h is None
+        ):
+            self._fp16_pk_checked = True
+            return False
+        if torch.cuda.is_current_stream_capturing():
+            return False
+        # Require >= 3.0 GiB free VRAM upfront so smaller cards never OOM on lazy weight copies.
+        free_vram, _ = torch.cuda.mem_get_info(dev)
+        avail_vram = free_vram + max(0, torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev))
+        if avail_vram < int(3.0 * (1024 ** 3)):
+            self._fp16_pk_checked = True
+            return False
+        self._fp16_pk_checked = True
+        H, Dh, LR, M = self.hc_mult, self.hidden_size, self.rank, self.proj_m
+
+        # Zero-pad proj_h[:M] to M_pad = ceil16(M) so all rows (including inject) run on the
+        # WMMA path with zero m_rem tail stall.
+        m_pad = ((M + 15) // 16) * 16
+        n_full = m_pad // 16
+        fn_src = self.proj_h[:M].view(M, H, Dh)
+        if m_pad != M:
+            fn_src = F.pad(fn_src, (0, 0, 0, 0, 0, m_pad - M))
+        # Pack [n_full, 16(row), H, D//16, 2(hw), 8(k8)] -> [n_full, H, D//16, 2(hw), 16(row), 8(k8)]
+        # so lane = hw * 16 + row reads 16B (8 halves) in one coalesced int4 load = 1 FP16 WMMA.
+        fn_pk = (
+            fn_src
+            .view(n_full, 16, H, Dh // 16, 2, 8)
+            .permute(0, 2, 3, 4, 1, 5)
+            .contiguous()
+        )
+
+        # Pack up [H, D, LR] -> [H, D//16, LR//16, 2(hw), 16(col), 8(k8)]
+        if self.up_h is not None:
+            up_src = self.up_h.view(H, Dh, LR)
+        else:
+            up_src = self.upx_h.permute(0, 1, 3, 2).reshape(H, Dh, LR)
+        upt_pk = (
+            up_src
+            .view(H, Dh // 16, 16, LR // 16, 2, 8)
+            .permute(0, 1, 3, 4, 2, 5)
+            .contiguous()
+        )
+
+        self._fn_pk = fn_pk
+        self._upt_pk = upt_pk
+        return True
 
     @override
     def unload(self):
@@ -640,6 +722,8 @@ class GatedResidual(Module):
         self.norm_w_raw = self.norm_w = self.w_h = None
         self.down_h = self.up_h = self.upx_h = self.inject_h = self.proj_h = None
         self._ws_cache = self._xw_cache = None
+        self._fn_pk = self._upt_pk = None
+        self._fp16_pk_checked = False
 
     @override
     def get_tensors(self):
@@ -834,8 +918,20 @@ class GatedResidual(Module):
                 dots = torch.empty((R, M, H), dtype = torch.float, device = dev)
                 post = torch.empty((R, H), dtype = torch.float, device = dev) if self.use_combine else None
                 mixed = torch.empty((R, Dh), dtype = torch.half, device = dev)
-            ext.gr_mix(s3, xw, self.proj_h[: self.proj_m], self.upx_h, self.w_h, self.rms_eps, dots, post, mixed,
-                       y_prev, post_prev)
+            used_fp16_pk = False
+            if (
+                _gr_rocm_fp16_pk_enable
+                and 2 <= R <= 16
+                and R * (self.rank + 8) <= 4224
+                and self._ensure_rocm_fp16_pk_weights(dev)
+            ):
+                used_fp16_pk = ext.gr_mix_fp16_pk(
+                    s3, xw, self._fn_pk, self._upt_pk, self.w_h, self.rms_eps,
+                    self.rank, self.proj_m, dots, post, mixed, y_prev, post_prev,
+                )
+            if not used_fp16_pk:
+                ext.gr_mix(s3, xw, self.proj_h[: self.proj_m], self.upx_h, self.w_h, self.rms_eps, dots, post, mixed,
+                           y_prev, post_prev)
         else:
             sub = _gr_sub_chunk if (_gr_sub_chunk > 0 and R > _gr_sub_chunk) else R
             if self.tiled:

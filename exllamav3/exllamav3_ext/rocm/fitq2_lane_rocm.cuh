@@ -276,6 +276,7 @@ FI int lred(int v, bool mx)
 template <int I> struct TileReader
 {
     using L = typename LaneFor<I>::T;
+    using Raw = typename L::Raw;
     L lane;
     const uint8_t* src;
     size_t tn, tk;
@@ -283,12 +284,23 @@ template <int I> struct TileReader
         : lane(threadIdx.x & 31, tk * 16), src(src), tn(tn), tk(tk)
     {
     }
+    __device__ __forceinline__ size_t tile_offset(u32 n, u32 k) const
+    {
+        return I == 15 ? ((size_t)n * tk * 16 + k) * 16 : ((size_t)k * tn + n) * L::W * 4;
+    }
+    __device__ __forceinline__ void load(u32 n, u32 k, Raw& raw) const
+    {
+        lane.load(src + tile_offset(n, k), raw);
+    }
+    __device__ __forceinline__ v2i decode(const Raw& raw) const
+    {
+        return lane.decode(raw);
+    }
     __device__ __forceinline__ v2i read(u32 n, u32 k) const
     {
-        size_t offset = I == 15 ? (n * tk * 16 + k) * 16 : (k * tn + n) * L::W * 4;
-        typename L::Raw raw;
-        lane.load(src + offset, raw);
-        return lane.decode(raw);
+        Raw raw;
+        load(n, k, raw);
+        return decode(raw);
     }
 };
 

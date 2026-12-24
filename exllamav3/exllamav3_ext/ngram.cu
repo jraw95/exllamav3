@@ -878,6 +878,14 @@ static bool probe_runs_warm(
 #endif
 }
 
+struct MultiRun
+{
+    int fd;
+    int64_t off;
+    int64_t out_off;
+    int64_t nbytes;
+};
+
 struct GatherJob
 {
     int fd;
@@ -889,7 +897,8 @@ struct GatherJob
     std::shared_ptr<MmapRegion> mmap_reg;
     const uint8_t* mmap_base = nullptr;
     std::vector<int64_t> uids_owned;
-    std::vector<std::pair<int64_t, int64_t>> tasks;   // uid-index spans [i0, i1)
+    std::vector<MultiRun> multi_runs;                 // non-empty for multi-shard gathers; tasks index into multi_runs
+    std::vector<std::pair<int64_t, int64_t>> tasks;   // uid-index spans [i0, i1) or multi_runs spans
     size_t next = 0;                                  // guarded by GatherPool::mx
     size_t pending = 0;                               // guarded by done_mx
     std::atomic<bool> failed { false };
@@ -906,6 +915,22 @@ struct GatherPool
 
     static void read_span(GatherJob* c, int64_t i0, int64_t i1)
     {
+        if (!c->multi_runs.empty())
+        {
+            for (int64_t r = i0; r < i1; ++r)
+            {
+                const MultiRun& mr = c->multi_runs[(size_t) r];
+                int64_t pos = 0;
+                while (pos < mr.nbytes)
+                {
+                    ssize_t got = pread(mr.fd, c->op + mr.out_off + pos,
+                                        (size_t) (mr.nbytes - pos), (off_t) (mr.off + pos));
+                    if (got <= 0) { c->failed.store(true); return; }
+                    pos += got;
+                }
+            }
+            return;
+        }
         if (c->mmap_base)
         {
             int64_t i = i0;
@@ -1229,6 +1254,114 @@ int64_t ngram_gather_start_cpu
     return (int64_t) (uintptr_t) job;
 }
 
+int64_t ngram_gather_multi_cpu
+(
+    const at::Tensor& fds,               // (S) int64 CPU contiguous
+    const at::Tensor& base_offsets,      // (S) int64 CPU contiguous
+    const at::Tensor& num_rows_per_shard,// (S) int64 CPU contiguous
+    int64_t rows_per_shard,
+    int64_t row_bytes,
+    const at::Tensor& uids,              // (U) int64 CPU contiguous
+    at::Tensor out                       // (U, ...) CPU contiguous, row stride == row_bytes
+)
+{
+    TORCH_CHECK(fds.device().is_cpu() && fds.dtype() == at::kLong && fds.is_contiguous() && fds.dim() == 1,
+                "ngram_gather_multi_cpu: fds must be contiguous 1D int64 CPU");
+    TORCH_CHECK(base_offsets.device().is_cpu() && base_offsets.dtype() == at::kLong && base_offsets.is_contiguous() &&
+                base_offsets.numel() == fds.numel(),
+                "ngram_gather_multi_cpu: bad base_offsets");
+    TORCH_CHECK(num_rows_per_shard.device().is_cpu() && num_rows_per_shard.dtype() == at::kLong &&
+                num_rows_per_shard.is_contiguous() && num_rows_per_shard.numel() == fds.numel(),
+                "ngram_gather_multi_cpu: bad num_rows_per_shard");
+    TORCH_CHECK(uids.device().is_cpu() && uids.dtype() == at::kLong && uids.is_contiguous(),
+                "ngram_gather_multi_cpu: uids must be contiguous int64 CPU");
+    TORCH_CHECK(out.device().is_cpu() && out.is_contiguous(), "ngram_gather_multi_cpu: bad out");
+    const int64_t S = fds.numel();
+    const int64_t U = uids.numel();
+    TORCH_CHECK(S > 0 && rows_per_shard > 0 && row_bytes >= 0, "ngram_gather_multi_cpu: bad shard metadata");
+    TORCH_CHECK(out.dim() >= 2 && out.size(0) >= U && out.stride(0) * (int64_t) out.element_size() == row_bytes,
+                "ngram_gather_multi_cpu: out shape");
+    if (!U || !row_bytes) return 0;
+
+    const int64_t* fds_p = (const int64_t*) fds.data_ptr();
+    const int64_t* off_p = (const int64_t*) base_offsets.data_ptr();
+    const int64_t* nr_p  = (const int64_t*) num_rows_per_shard.data_ptr();
+    const int64_t* up    = (const int64_t*) uids.data_ptr();
+    uint8_t* op          = (uint8_t*) out.data_ptr();
+
+    // Bounds-check all rows before releasing the GIL and coalesce consecutive rows per shard
+    std::vector<MultiRun> runs;
+    runs.reserve((size_t) std::min<int64_t>(U, 256));
+    int64_t i = 0;
+    while (i < U)
+    {
+        const int64_t u0 = up[i];
+        TORCH_CHECK_INDEX(u0 >= 0, "ngram_gather_multi_cpu: row index out of range");
+        const int64_t s = (S == 1) ? 0 : (u0 / rows_per_shard);
+        TORCH_CHECK_INDEX(s >= 0 && s < S, "ngram_gather_multi_cpu: row index out of range");
+        const int64_t local0 = u0 - s * rows_per_shard;
+        const int64_t s_rows = nr_p[s];
+        TORCH_CHECK_INDEX(local0 < s_rows, "ngram_gather_multi_cpu: row index out of range");
+
+        int64_t j = i + 1;
+        while (j < U)
+        {
+            const int64_t uj = up[j];
+            if (uj != up[j - 1] + 1) break;
+            const int64_t localj = uj - s * rows_per_shard;
+            if (localj >= s_rows) break;
+            ++j;
+        }
+        runs.push_back(MultiRun {
+            (int) fds_p[s],
+            off_p[s] + local0 * row_bytes,
+            i * row_bytes,
+            (j - i) * row_bytes,
+        });
+        i = j;
+    }
+
+    py::gil_scoped_release release;
+
+    #ifdef RWF_NOWAIT
+    constexpr size_t GATHER_MULTI_INLINE_MAX_RUNS = 128;
+    if (runs.size() <= GATHER_MULTI_INLINE_MAX_RUNS)
+    {
+        size_t left = 0;
+        for (size_t r = 0; r < runs.size(); ++r)
+        {
+            const MultiRun& mr = runs[r];
+            struct iovec iov { op + mr.out_off, (size_t) mr.nbytes };
+            ssize_t got = preadv2(mr.fd, &iov, 1, (off_t) mr.off, RWF_NOWAIT);
+            if (got != (ssize_t) mr.nbytes)
+                runs[left++] = mr;
+        }
+        if (!left) return 0;   // all rows were page-cache warm and completed inline
+        runs.resize(left);
+    }
+    #endif
+
+    auto* job = new GatherJob();
+    job->fd = -1;
+    job->base_offset = 0;
+    job->row_bytes = row_bytes;
+    job->uid_base = 0;
+    job->up = nullptr;
+    job->op = op;
+    job->multi_runs = std::move(runs);
+    const size_t n_runs = job->multi_runs.size();
+    const size_t max_tasks = 4 * (size_t) GATHER_POOL_THREADS;
+    const size_t group = (n_runs + max_tasks - 1) / max_tasks;
+    job->tasks.reserve((n_runs + group - 1) / group);
+    for (size_t r = 0; r < n_runs; r += group)
+    {
+        size_t r1 = std::min(n_runs, r + group);
+        job->tasks.emplace_back((int64_t) r, (int64_t) r1);
+    }
+    gather_pool()->submit(job, (size_t) GATHER_POOL_THREADS);
+    return (int64_t) (uintptr_t) job;
+}
+
 void ngram_gather_wait_cpu(int64_t handle)
 {
     if (!handle) return;
@@ -1241,6 +1374,23 @@ void ngram_gather_wait_cpu(int64_t handle)
         delete job;
     }
     TORCH_CHECK(!failed, "ngram_gather_wait_cpu: short read");
+}
+
+#else
+
+int64_t ngram_gather_multi_cpu
+(
+    const at::Tensor& fds,
+    const at::Tensor& base_offsets,
+    const at::Tensor& num_rows_per_shard,
+    int64_t rows_per_shard,
+    int64_t row_bytes,
+    const at::Tensor& uids,
+    at::Tensor out
+)
+{
+    TORCH_CHECK(false, "ngram_gather_multi_cpu is only implemented on POSIX/Linux");
+    return 0;
 }
 
 #endif  // ^ Linux (pread); the Windows version (overlapped ReadFile) is in ngram_gather_win.cpp
