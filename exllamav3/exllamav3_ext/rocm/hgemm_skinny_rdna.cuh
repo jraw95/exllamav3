@@ -136,13 +136,7 @@ static bool hgemm_skinny_wmma_try
     cudaStream_t stream
 )
 {
-    static int mode = -1;
-    if (mode < 0)
-    {
-        const char* e = std::getenv("EXL3_ROCM_SKINNY_WMMA");
-        mode = (e && e[0] == '0') ? 0 : 1;
-    }
-    if (!mode || !hgemm_skinny_is_gfx12(device)) return false;
+    if (!hgemm_skinny_is_gfx12(device)) return false;
     if (size_m < 1 || size_m > 16 || size_k < 64 || (size_k & 15) != 0 || (size_n & 63) != 0)
         return false;
     // Focus on FP32 output (where rocBLAS lacks matrix-core kernels on gfx12) and skinny-M FP16 matrices (>= 512 cols).

@@ -194,49 +194,65 @@ def _make_mock_generator(monkeypatch, jobs, batch_logits, *, tokenizer = None, d
     return g
 
 
+def _run_greedy_mode(
+    monkeypatch,
+    logits: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    *,
+    no_batch_greedy: bool,
+    no_batch_readback: bool = False,
+    tokenizer = None,
+    seed_base: int = 99,
+    cuda_sync: bool = False,
+):
+    monkeypatch.setattr(gen_mod, "_NO_BATCH_GREEDY", no_batch_greedy)
+    monkeypatch.setattr(gen_mod, "_NO_BATCH_READBACK", no_batch_readback)
+    monkeypatch.setenv("EXL3_NO_BATCH_GREEDY", "1" if no_batch_greedy else "0")
+    bsz = logits.shape[0]
+    jobs = [_make_mock_job(sampler = GreedySampler(), seed = seed_base + i, tokenizer = tokenizer) for i in range(bsz)]
+    g = _make_mock_generator(monkeypatch, jobs, logits, tokenizer = tokenizer)
+    if cuda_sync:
+        g.draft_sample_pinned = torch.empty((32, 16), dtype = torch.long, pin_memory = True)
+        g._sync_verify_pass = lambda dev, ready_event = None: (
+            ready_event.synchronize() if ready_event is not None else torch.cuda.current_stream(dev).synchronize()
+        )
+    g.iterate_gen([], draft_tokens)
+    return (
+        [j.received_tokens for j in jobs],
+        [j.rng.getstate() for j in jobs],
+        [j.accepted_draft_tokens for j in jobs],
+        [j.rejected_draft_tokens for j in jobs],
+        [j.receive_logits_calls for j in jobs],
+    )
+
+
 @pytest.mark.nogpu
 @pytest.mark.parametrize("bsz,all_accept", [(1, False), (1, True), (3, False), (3, True)])
 def test_batched_greedy_readback_matches_serial_and_preserves_rng(monkeypatch, bsz, all_accept):
     # Use torch SS_Argmax backend on CPU-only tests (ext.fused_sampler is CUDA-only)
     monkeypatch.setattr(sampler_custom_mod, "fused_sampler_enable", False)
-    W = 6
-    actual_vocab = 12
-    padded_vocab = 16
+    W, actual_vocab, padded_vocab = 6, 12, 16
     tok = SimpleNamespace(actual_vocab_size = actual_vocab)
 
     torch.manual_seed(42 + bsz + int(all_accept))
     logits = torch.randn(bsz, W, padded_vocab, dtype = torch.float32)
     # Put huge values in the padded vocab tail to confirm actual_vocab_size slicing works
     logits[..., actual_vocab:] = 100.0
-    expected_arg = torch.argmax(logits[..., :actual_vocab], dim = -1)
-
-    if all_accept:
-        draft_tokens = expected_arg[:, :-1].clone()
-    else:
-        draft_tokens = expected_arg[:, :-1].clone()
-        # Force rejection at different positions per row
+    draft_tokens = torch.argmax(logits[..., :actual_vocab], dim = -1)[:, :-1].clone()
+    if not all_accept:
         for r in range(bsz):
             mismatch_pos = min(r + 1, W - 2)
             draft_tokens[r, mismatch_pos] = (draft_tokens[r, mismatch_pos] + 1) % actual_vocab
 
-    def run_mode(no_batch_greedy: bool, no_batch_readback: bool):
-        monkeypatch.setattr(gen_mod, "_NO_BATCH_GREEDY", no_batch_greedy)
-        monkeypatch.setattr(gen_mod, "_NO_BATCH_READBACK", no_batch_readback)
-        monkeypatch.setenv("EXL3_NO_BATCH_GREEDY", "1" if no_batch_greedy else "0")
-        jobs = [_make_mock_job(sampler = GreedySampler(), seed = 99 + i, tokenizer = tok) for i in range(bsz)]
-        g = _make_mock_generator(monkeypatch, jobs, logits, tokenizer = tok)
-        g.iterate_gen([], draft_tokens)
-        return (
-            [j.received_tokens for j in jobs],
-            [j.rng.getstate() for j in jobs],
-            [j.accepted_draft_tokens for j in jobs],
-            [j.rejected_draft_tokens for j in jobs],
-            [j.receive_logits_calls for j in jobs],
-        )
-
-    toks_fast, rng_fast, acc_fast, rej_fast, calls_fast = run_mode(False, False)
-    toks_ref, rng_ref, acc_ref, rej_ref, calls_ref = run_mode(True, False)
-    toks_ser, rng_ser, acc_ser, rej_ser, _ = run_mode(True, True)
+    toks_fast, rng_fast, acc_fast, rej_fast, calls_fast = _run_greedy_mode(
+        monkeypatch, logits, draft_tokens, no_batch_greedy = False, tokenizer = tok,
+    )
+    toks_ref, rng_ref, acc_ref, rej_ref, calls_ref = _run_greedy_mode(
+        monkeypatch, logits, draft_tokens, no_batch_greedy = True, tokenizer = tok,
+    )
+    toks_ser, rng_ser, acc_ser, rej_ser, _ = _run_greedy_mode(
+        monkeypatch, logits, draft_tokens, no_batch_greedy = True, no_batch_readback = True, tokenizer = tok,
+    )
 
     assert toks_fast == toks_ref == toks_ser
     assert rng_fast == rng_ref == rng_ser
@@ -244,7 +260,6 @@ def test_batched_greedy_readback_matches_serial_and_preserves_rng(monkeypatch, b
     assert rej_fast == rej_ref == rej_ser
     assert all(c == 0 for c in calls_fast), "batched greedy should bypass per-position receive_logits"
     assert all(c == W for c in calls_ref), "EXL3_NO_BATCH_GREEDY=1 should run W receive_logits calls"
-    # Verify no padded token ID >= actual_vocab was ever chosen
     assert all(t < actual_vocab for row in toks_fast for t in row)
 
 
@@ -276,31 +291,18 @@ def test_batched_greedy_mixed_batch_and_first_token_nan(monkeypatch):
 
 
 def test_batched_greedy_cuda_readback_parity(monkeypatch, device):
-    monkeypatch.setattr(gen_mod, "_NO_BATCH_GREEDY", False)
-    monkeypatch.setattr(gen_mod, "_NO_BATCH_READBACK", False)
-    monkeypatch.setenv("EXL3_NO_BATCH_GREEDY", "0")
-
-    W = 8
-    bsz = 2
+    W, bsz = 8, 2
     torch.manual_seed(7)
     logits = torch.randn(bsz, W, 64, dtype = torch.float16, device = device)
     draft_tokens = torch.argmax(logits[:, :-1, :], dim = -1).cpu()
     draft_tokens[1, 2] = (draft_tokens[1, 2] + 1) % 64
 
-    def run_one(no_batch_greedy: bool):
-        monkeypatch.setattr(gen_mod, "_NO_BATCH_GREEDY", no_batch_greedy)
-        monkeypatch.setenv("EXL3_NO_BATCH_GREEDY", "1" if no_batch_greedy else "0")
-        jobs = [_make_mock_job(sampler = GreedySampler(), seed = 55 + i) for i in range(bsz)]
-        g = _make_mock_generator(monkeypatch, jobs, logits)
-        g.draft_sample_pinned = torch.empty((32, 16), dtype = torch.long, pin_memory = True)
-        g._sync_verify_pass = lambda dev, ready_event = None: (
-            ready_event.synchronize() if ready_event is not None else torch.cuda.current_stream(dev).synchronize()
-        )
-        g.iterate_gen([], draft_tokens)
-        return [j.received_tokens for j in jobs], [j.rng.getstate() for j in jobs]
-
-    toks_fast, rng_fast = run_one(False)
-    toks_ref, rng_ref = run_one(True)
+    toks_fast, rng_fast, *_ = _run_greedy_mode(
+        monkeypatch, logits, draft_tokens, no_batch_greedy = False, seed_base = 55, cuda_sync = True,
+    )
+    toks_ref, rng_ref, *_ = _run_greedy_mode(
+        monkeypatch, logits, draft_tokens, no_batch_greedy = True, seed_base = 55, cuda_sync = True,
+    )
     assert toks_fast == toks_ref
     assert rng_fast == rng_ref
 
@@ -314,49 +316,49 @@ def _make_stub_dflash_model(device: torch.device, target_layer_ids = (5, 2), hid
     w_proj = torch.randn(hidden * len(target_layer_ids), hidden, dtype = torch.float16, device = device)
     w_norm = torch.ones(hidden, dtype = torch.float16, device = device)
 
-    class _Proj:
-        def forward(self, x, params, out_dtype = None):
-            y = x.half() @ w_proj
-            return y.to(out_dtype) if out_dtype is not None else y
-
-    class _Norm:
-        def forward(self, x, params, out_dtype = None):
-            xf = x.float()
-            y = xf * torch.rsqrt(xf.pow(2).mean(dim = -1, keepdim = True) + 1e-6) * w_norm.float()
-            return y.to(out_dtype) if out_dtype is not None else y
+    def _norm(x, params, out_dtype = None):
+        xf = x.float()
+        y = xf * torch.rsqrt(xf.pow(2).mean(dim = -1, keepdim = True) + 1e-6) * w_norm.float()
+        return y.to(out_dtype) if out_dtype is not None else y
 
     m = object.__new__(DFlash2Model)
     m.config = SimpleNamespace(target_layer_ids = list(target_layer_ids))
-    m.input_layer = SimpleNamespace(device = device, proj = _Proj(), norm = _Norm())
+    m.input_layer = SimpleNamespace(
+        device = device,
+        proj = SimpleNamespace(forward = lambda x, params, out_dtype = None: (x.half() @ w_proj).to(out_dtype) if out_dtype is not None else (x.half() @ w_proj)),
+        norm = SimpleNamespace(forward = _norm),
+    )
     m.attn_modules = []
     return m
+
+
+def _assert_dflash_overlap_parity(device: torch.device, lengths: list[int], W: int, H: int, seed: int, tol: float):
+    m = _make_stub_dflash_model(device, target_layer_ids = [5, 2], hidden = H)
+    torch.manual_seed(seed)
+    taps = [torch.randn(len(lengths), W, H, dtype = torch.float16, device = device) for _ in range(2)]
+    ev = torch.cuda.Event() if device.type == "cuda" else None
+    if ev is not None:
+        ev.record(torch.cuda.current_stream(device))
+    projected = m.project_target_hidden(taps)
+    if ev is not None:
+        ev.synchronize()
+
+    params_ov, params_ref = {}, {}
+    m.update_kv_from_target(taps, None, params_ov, lengths = lengths, projected_hidden = projected)
+    m.update_kv_from_target(taps, None, params_ref, lengths = lengths)
+    if max(lengths) <= 0:
+        assert "target_hidden_cc" not in params_ov and "target_hidden_cc" not in params_ref
+    else:
+        assert params_ov["target_hidden_cc"].is_contiguous()
+        assert params_ov["target_hidden_cc"].shape == (len(lengths), max(lengths), H)
+        diff = (params_ov["target_hidden_cc"].float() - params_ref["target_hidden_cc"].float()).abs().max().item()
+        assert diff <= tol
 
 
 @pytest.mark.nogpu
 @pytest.mark.parametrize("lengths", [[1], [4], [4, 2, 1], [3, 0, 2], [0, 0]])
 def test_dflash_project_target_hidden_parity(lengths):
-    bsz = len(lengths)
-    W = 5
-    H = 8
-    m = _make_stub_dflash_model(torch.device("cpu"), target_layer_ids = [5, 2], hidden = H)
-    torch.manual_seed(11)
-    taps = [torch.randn(bsz, W, H, dtype = torch.float16) for _ in range(2)]
-
-    projected = m.project_target_hidden(taps)
-    params_ov = {}
-    m.update_kv_from_target(taps, None, params_ov, lengths = lengths, projected_hidden = projected)
-
-    params_ref = {}
-    m.update_kv_from_target(taps, None, params_ref, lengths = lengths)
-
-    if max(lengths) <= 0:
-        assert "target_hidden_cc" not in params_ov
-        assert "target_hidden_cc" not in params_ref
-    else:
-        assert params_ov["target_hidden_cc"].is_contiguous()
-        max_abs_diff = (params_ov["target_hidden_cc"].float() - params_ref["target_hidden_cc"].float()).abs().max().item()
-        assert max_abs_diff == 0.0
-        assert params_ov["target_hidden_cc"].shape == (bsz, max(lengths), H)
+    _assert_dflash_overlap_parity(torch.device("cpu"), lengths, W = 5, H = 8, seed = 11, tol = 0.0)
 
 
 @pytest.mark.nogpu
@@ -367,45 +369,38 @@ def test_generator_overlaps_dflash_projection_before_sync(monkeypatch, overlap_d
     monkeypatch.setenv("EXL3_NO_OVERLAP_DFLASH_KV", "1" if overlap_disabled else "0")
 
     events = []
-    W = 4
-    H = 8
+    W, H = 4, 8
     taps = [torch.randn(1, W, H, dtype = torch.float16) for _ in range(2)]
     base_draft = _make_stub_dflash_model(torch.device("cpu"), target_layer_ids = [0, 1], hidden = H)
 
-    class _TrackedDraft:
-        input_layer = base_draft.input_layer
-        draft_verifier_params = {"export_state_layers": {0, 1}}
+    def _proj_tracked(target_hidden):
+        events.append("project_target_hidden")
+        return base_draft.project_target_hidden(target_hidden)
 
-        def project_target_hidden(self, target_hidden):
-            events.append("project_target_hidden")
-            return base_draft.project_target_hidden(target_hidden)
+    def _upd_tracked(target_hidden, cache, lengths, params, projected_hidden = None):
+        events.append(("update_kv_from_target", list(lengths), projected_hidden is not None))
+        return base_draft.update_kv_from_target(
+            target_hidden, cache, params, lengths = lengths, projected_hidden = projected_hidden
+        )
 
-        def update_kv_from_target(self, target_hidden, cache, lengths, params, projected_hidden = None):
-            events.append(("update_kv_from_target", list(lengths), projected_hidden is not None))
-            return base_draft.update_kv_from_target(
-                target_hidden, cache, params, lengths = lengths, projected_hidden = projected_hidden
-            )
+    tracked_draft = SimpleNamespace(
+        input_layer = base_draft.input_layer,
+        draft_verifier_params = {"export_state_layers": {0, 1}},
+        project_target_hidden = _proj_tracked,
+        update_kv_from_target = _upd_tracked,
+    )
 
     logits = torch.zeros(1, W, 16)
-    logits[0, 0, 5] = 10.0
-    logits[0, 1, 6] = 10.0
-    logits[0, 2, 7] = 10.0
+    logits[0, 0, 5] = logits[0, 1, 6] = logits[0, 2, 7] = 10.0
     draft_tokens = torch.tensor([[5, 9, 7]], dtype = torch.long)  # accepts pos 0, rejects pos 1 -> len 2
 
     job = _make_mock_job(sampler = GreedySampler(), seed = 1)
     orig_recv = job.receive_sample
-    def tracked_recv(*args, **kwargs):
-        events.append("receive_sample")
-        return orig_recv(*args, **kwargs)
-    job.receive_sample = tracked_recv
+    job.receive_sample = lambda *a, **kw: (events.append("receive_sample"), orig_recv(*a, **kw))[1]
 
-    g = _make_mock_generator(monkeypatch, [job], logits, draft_model = _TrackedDraft(), dflash_draft = True)
-    def forward_with_exports(input_ids, params):
-        params["export_states"] = taps
-        return logits.clone()
-    g.model.forward = forward_with_exports
+    g = _make_mock_generator(monkeypatch, [job], logits, draft_model = tracked_draft, dflash_draft = True)
+    g.model.forward = lambda input_ids, params: (params.__setitem__("export_states", taps), logits.clone())[1]
     g._sync_verify_pass = lambda dev, ready_event = None: events.append("sync_verify_pass")
-
     g.iterate_gen([], draft_tokens)
 
     if not overlap_disabled:
@@ -419,23 +414,7 @@ def test_generator_overlaps_dflash_projection_before_sync(monkeypatch, overlap_d
 
 
 def test_dflash_overlap_cuda_parity(device):
-    bsz, W, H = 2, 8, 64
-    m = _make_stub_dflash_model(device, target_layer_ids = [5, 2], hidden = H)
-    torch.manual_seed(33)
-    taps = [torch.randn(bsz, W, H, dtype = torch.float16, device = device) for _ in range(2)]
-
-    ev = torch.cuda.Event()
-    ev.record(torch.cuda.current_stream(device))
-    projected = m.project_target_hidden(taps)
-    ev.synchronize()
-
-    params_ov = {}
-    m.update_kv_from_target(taps, None, params_ov, lengths = [5, 2], projected_hidden = projected)
-    params_ref = {}
-    m.update_kv_from_target(taps, None, params_ref, lengths = [5, 2])
-
-    max_abs_diff = (params_ov["target_hidden_cc"].float() - params_ref["target_hidden_cc"].float()).abs().max().item()
-    assert max_abs_diff <= 1e-3
+    _assert_dflash_overlap_parity(device, [5, 2], W = 8, H = 64, seed = 33, tol = 1e-3)
 
 
 # ---------------------------------------------------------------------------
@@ -529,18 +508,14 @@ def test_draft_hip_graph_gpu_capture_replay_and_swa_ring_shift(monkeypatch, devi
             y = (x.half() @ self.w).float() + pos + scale + ring_bias
             return y.to(x.dtype)
 
-    class _StubStateLayer:
-        def __init__(self, dev):
-            self.k = torch.arange(S * H, dtype = torch.float16, device = dev).view(1, S, 1, H) * 1e-3
-            self.v = self.k.clone()
-        def get_state_tensors(self):
-            return self.k, self.v
+    def _make_state_layer(dev):
+        k = torch.arange(S * H, dtype = torch.float16, device = dev).view(1, S, 1, H) * 1e-3
+        v = k.clone()
+        return SimpleNamespace(k = k, v = v, get_state_tensors = lambda: (k, v))
 
-    class _StubRecCache:
-        def __init__(self, layers):
-            self.layers = layers
-        def get_recurrent_layer(self, key):
-            return self.layers[key[0]]
+    def _make_rec_cache(dev):
+        layers = {i: _make_state_layer(dev) for i in range(5)}
+        return SimpleNamespace(layers = layers, get_recurrent_layer = lambda key: layers[key[0]])
 
     class _StubDraftModel:
         loaded_tp = False
@@ -558,8 +533,8 @@ def test_draft_hip_graph_gpu_capture_replay_and_swa_ring_shift(monkeypatch, devi
     for mg, me in zip(model_g.swa_layers, model_e.swa_layers):
         me.w.copy_(mg.w)
 
-    rc_g = _StubRecCache({i: _StubStateLayer(device) for i in range(5)})
-    rc_e = _StubRecCache({i: _StubStateLayer(device) for i in range(5)})
+    rc_g = _make_rec_cache(device)
+    rc_e = _make_rec_cache(device)
     rs_g = SimpleNamespace(cache = rc_g, slot = 0, position = S - 24, window_beg = 0, wshift = 0, exported = False)
     rs_e = SimpleNamespace(cache = rc_e, slot = 0, position = S - 24, window_beg = 0, wshift = 0, exported = False)
 
@@ -688,16 +663,13 @@ def _make_gpu_ple_layer(device: torch.device, *, with_conv: bool, hc_mult: int =
     layer._lora_any = False
 
     hc = hc_mult * hidden
-    # Simple deterministic n-gram embedding mock producing (bsz, seq, ple_dim) fp16
     emb_table = torch.randn(256, ple_dim, dtype = torch.float16, device = device) * 0.2
     ctx = 2
-    class _StubPLEEmb:
-        context_len = ctx
-        eos_token_id = 0
-        def forward(self, history, params):
-            toks = history[:, ctx:].to(device)
-            return emb_table[toks % 256]
-    layer.ple_embedding = _StubPLEEmb()
+    layer.ple_embedding = SimpleNamespace(
+        context_len = ctx,
+        eos_token_id = 0,
+        forward = lambda history, params: emb_table[history[:, ctx:].to(device) % 256],
+    )
 
     def _make_norm(size):
         n = object.__new__(RMSNorm)
@@ -744,65 +716,23 @@ def _make_gpu_ple_layer(device: torch.device, *, with_conv: bool, hc_mult: int =
     return layer
 
 
+@pytest.mark.parametrize("with_conv", [False, True])
 @pytest.mark.parametrize("bsz,seq,slots,save_history", [
     (4, 1, [0, 1, 2, 3], False),
     (4, 4, [0, 1, 2, 3], True),
     (4, 2, [3, 0, 2, 1], False),
 ])
-def test_ple_batched_convless_decode_fast_path_gpu_parity(device, bsz, seq, slots, save_history):
-    layer = _make_gpu_ple_layer(device, with_conv = False)
-    H, D = layer.hc_mult, layer.hidden_size
-    ctx = layer.ple_embedding.context_len
-    n_slots = max(slots) + 1
-
-    id_state_fast = torch.randint(0, 100, (n_slots, ctx + seq + 4), dtype = torch.int64)
-    id_state_ref = id_state_fast.clone()
-    rsl_fast = SimpleNamespace(get_state_tensors = lambda: (None, id_state_fast))
-    rc_fast = SimpleNamespace(get_recurrent_layer = lambda key: rsl_fast)
-    rsg_fast = [SimpleNamespace(cache = rc_fast, slot = s, exported = False) for s in slots]
-
-    torch.manual_seed(202)
-    x_fast = torch.randn(bsz, seq, H, D, dtype = torch.float32, device = device)
-    x_ref = x_fast.clone()
-    ids = torch.randint(1, 200, (bsz, seq), dtype = torch.int64)
-
-    params_fast = {"input_ids": ids, "recurrent_states": rsg_fast, "recurrent_history": save_history}
-    out_fast = layer.forward(x_fast, params_fast)
-
-    # Reference path: exact op-by-op forward_streams_reference
-    prev = torch.stack([id_state_ref[s, :ctx] for s in slots])
-    hist = torch.cat((prev, ids), dim = 1)
-    emb = layer.ple_embedding.forward(hist, {})
-    delta_ref, _ = layer.forward_streams_reference(x_ref, emb, {})
-    out_ref = x_ref + delta_ref
-    for i, s in enumerate(slots):
-        if save_history:
-            wi = min(id_state_ref.shape[-1], hist.shape[-1])
-            id_state_ref[s, -wi:].copy_(hist[i, -wi:])
-        else:
-            id_state_ref[s, :ctx].copy_(hist[i, -ctx:])
-
-    max_abs_diff = (out_fast - out_ref).abs().max().item()
-    assert max_abs_diff < 5e-3, f"batched conv-less PLE max_abs_diff={max_abs_diff}"
-    assert torch.equal(id_state_fast, id_state_ref)
-
-
-@pytest.mark.parametrize("bsz,seq,slots,save_history", [
-    (4, 1, [0, 1, 2, 3], False),
-    (4, 4, [0, 1, 2, 3], True),
-    (4, 2, [3, 0, 2, 1], False),
-])
-def test_ple_batched_conv_state_gather_scatter_gpu_parity(device, bsz, seq, slots, save_history):
-    layer = _make_gpu_ple_layer(device, with_conv = True)
+def test_ple_batched_decode_gpu_parity(device, with_conv, bsz, seq, slots, save_history):
+    layer = _make_gpu_ple_layer(device, with_conv = with_conv)
     H, D = layer.hc_mult, layer.hidden_size
     hc = H * D
     ctx = layer.ple_embedding.context_len
     win = layer.conv_state_len
     n_slots = max(slots) + 1
 
-    torch.manual_seed(303)
-    conv_fast = torch.randn(n_slots, hc, win + seq + 4, dtype = torch.float16, device = device) * 0.2
-    conv_ref = conv_fast.clone()
+    torch.manual_seed(303 if with_conv else 202)
+    conv_fast = torch.randn(n_slots, hc, win + seq + 4, dtype = torch.float16, device = device) * 0.2 if with_conv else None
+    conv_ref = conv_fast.clone() if with_conv else None
     id_fast = torch.randint(0, 100, (n_slots, ctx + seq + 4), dtype = torch.int64)
     id_ref = id_fast.clone()
 
@@ -817,25 +747,28 @@ def test_ple_batched_conv_state_gather_scatter_gpu_parity(device, bsz, seq, slot
     params_fast = {"input_ids": ids, "recurrent_states": rsg_fast, "recurrent_history": save_history}
     out_fast = layer.forward(x_fast, params_fast)
 
-    # Reference path
+    # Reference path: exact op-by-op forward_streams_reference
     prev = torch.stack([id_ref[s, :ctx] for s in slots])
     hist = torch.cat((prev, ids), dim = 1)
     emb = layer.ple_embedding.forward(hist, {})
-    cs_ref = torch.stack([conv_ref[s, :, :win] for s in slots])
+    cs_ref = torch.stack([conv_ref[s, :, :win] for s in slots]) if with_conv else None
     delta_ref, conv_stream_ref = layer.forward_streams_reference(x_ref, emb, {}, conv_state = cs_ref)
     out_ref = x_ref + delta_ref
     for i, s in enumerate(slots):
         if save_history:
-            w = min(conv_ref.shape[-1], conv_stream_ref.shape[-1])
-            conv_ref[s, :, -w:].copy_(conv_stream_ref[i, :, -w:])
+            if with_conv:
+                w = min(conv_ref.shape[-1], conv_stream_ref.shape[-1])
+                conv_ref[s, :, -w:].copy_(conv_stream_ref[i, :, -w:])
             wi = min(id_ref.shape[-1], hist.shape[-1])
             id_ref[s, -wi:].copy_(hist[i, -wi:])
         else:
-            conv_ref[s, :, :win].copy_(conv_stream_ref[i, :, -win:])
+            if with_conv:
+                conv_ref[s, :, :win].copy_(conv_stream_ref[i, :, -win:])
             id_ref[s, :ctx].copy_(hist[i, -ctx:])
 
     max_abs_diff = (out_fast - out_ref).abs().max().item()
-    assert max_abs_diff < 5e-3, f"batched conv PLE max_abs_diff={max_abs_diff}"
-    conv_diff = (conv_fast.float() - conv_ref.float()).abs().max().item()
-    assert conv_diff < 5e-3, f"batched conv_state max_abs_diff={conv_diff}"
+    assert max_abs_diff < 5e-3, f"batched PLE (with_conv={with_conv}) max_abs_diff={max_abs_diff}"
+    if with_conv:
+        conv_diff = (conv_fast.float() - conv_ref.float()).abs().max().item()
+        assert conv_diff < 5e-3, f"batched conv_state max_abs_diff={conv_diff}"
     assert torch.equal(id_fast, id_ref)

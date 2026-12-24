@@ -1,11 +1,7 @@
-"""FITQ 2.0-dev codes and CPU reference in native [output, input] orientation."""
+"""FITQ 2.0-dev codes and layout specifications."""
 
 from dataclasses import dataclass
-import math
 import struct
-
-import numpy as np
-import torch
 
 
 @dataclass(frozen=True)
@@ -69,150 +65,8 @@ def resolve_fitq2_code(code_or_id: str | int) -> Fitq2CodeSpec:
     raise ValueError(f"Unknown FITQ 2.0 code or marker {code_or_id!r}")
 
 
-def _array(x):
-    return x.detach().cpu().numpy() if isinstance(x, torch.Tensor) else np.asarray(x)
-
-
-def _result(x, like):
-    x = np.ascontiguousarray(x)
-    return torch.from_numpy(x) if isinstance(like, torch.Tensor) else x
-
-
-def pack_signs(signs) -> np.ndarray:
-    x = _array(signs)
-    if x.ndim != 1 or not x.size or not np.all((x == 1) | (x == -1)):
-        raise ValueError("Expected a nonempty vector of signs (+1 or -1)")
-    return np.packbits(np.pad(x == -1, (0, -x.size % 32)), bitorder="little").view("<u4")
-
-
-def unpack_signs(words, n: int) -> np.ndarray:
-    w = np.ascontiguousarray(_array(words))
-    if n <= 0 or w.dtype not in (np.int32, np.uint32) or w.shape != ((n + 31) // 32,):
-        raise ValueError("Invalid packed sign words")
-    bits = np.unpackbits(w.view(np.uint8), bitorder="little")
-    if bits[n:].any():
-        raise ValueError("Nonzero unused high bits in signs")
-    return 1.0 - 2.0 * bits[:n]
-
-
-def validate_s_row(s_row, n: int, *, allow_fp16: bool = False) -> np.ndarray:
-    x = _array(s_row)
-    if x.shape != (n,) or n <= 0:
-        raise ValueError(f"Expected s_row of length {n}")
-    if x.dtype == np.float32:
-        valid = x >= np.finfo(np.float32).tiny
-    elif allow_fp16 and x.dtype == np.float16:
-        valid = x > 0
-    else:
-        raise ValueError("Invalid s_row dtype")
-    if not (valid & np.isfinite(x)).all():
-        raise ValueError("Expected positive finite normal FP32 or positive finite legacy FP16 s_row")
-    return x.astype(np.float32, copy=False)
-
-
-_K0 = np.array([0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423], dtype=np.uint32)
-_K1 = np.array([0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37], dtype=np.uint32)
-
-
-def _coarse(words, c):
-    t = np.arange(256 // c.V, dtype=np.uint32)
-    end = (t + 1) * c.kS
-    w = (end - 1) // 32
-    ring = words[..., :c.coarse_words].astype(np.uint64)
-    pair = (np.roll(ring, 1, axis=-1) << 32) | ring
-    x = ((pair[..., w] >> (32 * (w + 1) - end)) & ((1 << c.L) - 1)).astype(np.uint32)
-    shifts = np.arange(4, dtype=np.uint32) * 8
-    a = ((x * _K0[t % 4])[..., None] >> shifts) & 255
-    if c.V == 16:
-        if c.coarse_fam == "v16_tern":
-            a -= (a >> 1) & 0x55
-        return np.concatenate([(a >> shift) & 3 for shift in range(0, 8, 2)], axis=-1)
-    if c.coarse_fam == "u4_v8":
-        return np.concatenate((a & 15, a >> 4), axis=-1)
-    b = ((x * _K1[t % 4])[..., None] >> shifts) & 255
-    q = (a & 15) + (a >> 4)
-    if c.V == 8:
-        return np.concatenate((q, (b & 15) + (b >> 4)), axis=-1)
-    if c.coarse_fam in ("q3", "q4"):
-        q += b & 15
-    if c.coarse_fam == "q4":
-        q += b >> 4
-    return q
-
-
-def _fine(words, bits):
-    lanes = words.view(np.uint8).reshape(*words.shape[:2], -1, 4)
-    if bits == 3:
-        # Three bytes per lane hold six low triples, then two split triples.
-        a, b, d = np.moveaxis(lanes.reshape(*lanes.shape[:2], 8, 3, 4), -2, 0)
-        steps = [(u >> shift) & 7 for u in (a, b, d) for shift in (0, 3)]
-        steps.extend([(a >> 6) | ((b >> 4) & 4), (b >> 7) | ((d >> 5) & 6)])
-    else:
-        steps = [(lanes >> i) & ((1 << bits) - 1) for i in range(0, 8, bits)]
-    return np.stack(steps, axis=-2).reshape(*words.shape[:2], 64, 4)
-
-
-def decode_tiles_cpu(streams, code):
-    """Return uint8 [K/16, N/16, 256]. plain8 stores the raw bytes in [N, K]."""
-    c = resolve_fitq2_code(code)
-    x = np.ascontiguousarray(_array(streams))
-    if not x.size:
-        raise ValueError("Empty FITQ input")
-    if c.name == "plain8":
-        if x.ndim != 2 or x.dtype != np.uint8 or any(d % 16 for d in x.shape):
-            raise ValueError("Expected 16-aligned plain8 uint8 [N, K]")
-        n, k = x.shape
-        q = x.reshape(n // 16, 16, k // 16, 16).transpose(2, 0, 1, 3)
-    else:
-        if x.ndim != 3 or x.dtype not in (np.uint32, np.int32, np.int16) or x.shape[2] * x.itemsize != 4 * c.words:
-            raise ValueError(f"Invalid {c.name} streams, expected {c.words} words per tile")
-        words = x.view("<u4")
-        q = c.sc * _coarse(words, c)
-        if c.f_bits:
-            q += c.delta * _fine(words[..., c.coarse_words:], c.f_bits)
-    return _result(q.reshape(*q.shape[:2], 256).astype(np.uint8), streams)
-
-
-def reconstruct_rotated_cpu(streams_or_q, s_row, code, *, unit_override=0.0):
-    c = resolve_fitq2_code(code)
-    q = _array(decode_tiles_cpu(streams_or_q, code))
-    tk, tn = q.shape[:2]
-    s = validate_s_row(s_row, tn * 16, allow_fp16=True)
-    if c.name == "plain8":
-        if unit_override != 0.0:
-            raise ValueError("plain8 does not accept unit_override")
-        rows = q.reshape(tk, tn, 16, 16).transpose(1, 2, 0, 3).reshape(tn * 16, tk * 16)
-        return _result((rows.astype(np.float32) - np.float32(c.centre)) * s[:, None], streams_or_q)
-    unit = np.float32(unit_override or c.unit_f32)
-    if not np.isfinite(unit) or unit <= 0:
-        raise ValueError("Invalid FITQ unit")
-    rows = q.reshape(tk, tn, 16, 16).transpose(1, 2, 0, 3).reshape(tn * 16, tk * 16)
-    return _result(((rows.astype(np.float32) - np.float32(c.centre)) * unit) * s[:, None], streams_or_q)
-
-
 def validate_rotation(block, length, has_signs):
     if type(block) is not int or (block == 1) != (not has_signs) or (
         block != 1 and (block < 128 or block & (block - 1) or length % block)
     ):
         raise ValueError(f"Invalid rotation block {block!r} for length {length} and signs={has_signs}")
-
-
-def _unrotate_axis(x, block, signs):
-    validate_rotation(block, x.shape[-1], signs is not None)
-    if block == 1:
-        return x
-    y = x
-    h = 1
-    while h < block:
-        a, b = np.moveaxis(y.reshape(-1, 2, h), 1, 0)
-        y = np.stack((a + b, a - b), axis=1)
-        h *= 2
-    return (y.reshape(x.shape) / math.sqrt(block)) * unpack_signs(signs, x.shape[-1])
-
-
-def reconstruct_unrotated_cpu(streams_or_q, s_row, code, *, sign_in=None, out_signs=None,
-                               rot_in=128, rot_out=128, unit_override=0.0):
-    rotated = reconstruct_rotated_cpu(streams_or_q, s_row, code, unit_override=unit_override)
-    x = _unrotate_axis(_array(rotated).astype(np.float64), rot_in, sign_in)
-    x = _unrotate_axis(x.T, rot_out, out_signs).T
-    return _result(x.astype(np.float32), streams_or_q)

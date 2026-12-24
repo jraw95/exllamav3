@@ -170,40 +170,11 @@ def _resolve_out_dtypes(linears, out_dtypes):
     return resolved
 
 
-_DECODE_SCRATCH: dict[torch.device, dict] = {}
-
-
-def _get_decode_planes(device: torch.device, m: int, k: int):
-    buf = _DECODE_SCRATCH.setdefault(device, {})
-    need_mk = m * k
-    need_mb = m * (k // 128)
-    if buf.get("mk", 0) < need_mk:
-        buf["hi"] = torch.empty(need_mk, dtype=torch.int8, device=device)
-        buf["lo"] = torch.empty(need_mk, dtype=torch.uint8, device=device)
-        buf["q8"] = torch.empty(need_mk, dtype=torch.int8, device=device)
-        buf["mk"] = need_mk
-    if buf.get("mb", 0) < need_mb:
-        buf["stats"] = torch.empty((3, need_mb), dtype=torch.float32, device=device)
-        buf["mb"] = need_mb
-    hi = buf["hi"][:need_mk].view(m, k)
-    lo = buf["lo"][:need_mk].view(m, k)
-    q8 = buf["q8"][:need_mk].view(m, k)
-    st = buf["stats"][:, :need_mb].view(3, m, k // 128)
-    return hi, lo, q8, st[0], st[1], st[2]
-
-
-def _get_gemv_workspace(device: torch.device, m: int, group):
-    # fitq2_gemv_wmma resets every touched counts[id] to 0 before exit.
-    slots = sum(a.out_features // 128 for a in group) * 2 + 512
-    elems = slots * m * 128
-    buf = _DECODE_SCRATCH.setdefault(device, {})
-    if buf.get("parts_elems", 0) < elems:
-        buf["parts"] = torch.empty(elems, dtype=torch.float32, device=device)
-        buf["parts_elems"] = elems
-    if buf.get("counts_slots", 0) < slots:
-        buf["counts"] = torch.zeros(slots, dtype=torch.int32, device=device)
-        buf["counts_slots"] = slots
-    return buf["parts"], buf["counts"]
+def fitq2_a16_min_bits() -> float:
+    threshold = float(os.environ.get("EXL3_FITQ2_A16_MIN_BITS", "5"))
+    if not math.isfinite(threshold):
+        raise ValueError("EXL3_FITQ2_A16_MIN_BITS must be finite")
+    return threshold
 
 
 def _get_gemv_plan(linears, dtypes, threshold):
@@ -234,26 +205,12 @@ def _get_gemv_plan(linears, dtypes, threshold):
 
 
 def _decode(linears, x, dtypes):
-    threshold = float(os.environ.get("EXL3_FITQ2_A16_MIN_BITS", "5"))
-    if not math.isfinite(threshold):
-        raise ValueError("EXL3_FITQ2_A16_MIN_BITS must be finite")
-    if len(linears) <= 16 and hasattr(ext, "Fitq2GemvPlan"):
+    threshold = fitq2_a16_min_bits()
+    if len(linears) <= 16:
         return _get_gemv_plan(linears, dtypes, threshold).run(x)
-    m, k = x.shape
-    hi, lo, q8, sx, cb16, cb8 = _get_decode_planes(x.device, m, k)
-    ext.fitq2_rot_quant_decode(x, linears[0].sign_in, hi, lo, q8, sx, cb16, cb8)
     outputs = []
     for start in range(0, len(linears), 16):
-        group = linears[start:start + 16]
-        gdtypes = dtypes[start:start + 16]
-        y = [x.new_empty((m, a.out_features), dtype=dt) for a, dt in zip(group, gdtypes)]
-        parts, counts = _get_gemv_workspace(x.device, m, group)
-        ext.fitq2_gemv_wmma(
-            [a.streams_or_q for a in group], [a.s_row for a in group], [a.out_signs for a in group],
-            [a.code.code_id for a in group], [a.unit for a in group], hi, lo, q8, sx, cb16, cb8, y,
-            [a.code.bits >= threshold for a in group], parts, counts,
-        )
-        outputs.extend(y)
+        outputs.extend(_get_gemv_plan(linears[start:start + 16], dtypes[start:start + 16], threshold).run(x))
     return outputs
 
 
@@ -327,61 +284,6 @@ def forward_fitq2_batch(linears, x, *, hb_idx=None, out_dtypes=None):
         results[i] = y.view(*x.shape[:-1], a.out_features)
         a.dispatch_counts[mode] += 1
     return results
-
-
-def forward_fitq2_routed_decode(linears, x, *, out_dtype=None):
-    """Apply distinct matrices sharing input signs to distinct rows x[i] (1..64 rows).
-
-    Shares a single input rotation and quantization launch across all rows, then
-    dispatches each row's matrix directly into the stacked output tensor [M, N].
-    """
-    if not linears:
-        raise ValueError("Expected at least one FitQ2 linear")
-    if x.ndim != 2 or x.size(0) != len(linears) or not (1 <= x.size(0) <= 64):
-        raise ValueError("Expected x of shape [len(linears), K] with 1..64 rows")
-    if x.dtype not in (torch.float16, torch.float32):
-        raise ValueError("Expected FP16 or FP32 activations")
-    first = linears[0]
-    m, k = x.shape
-    n = first.out_features
-    target_dtype = first.out_dtype if out_dtype is None else out_dtype
-    if target_dtype not in (torch.float16, torch.float32):
-        raise ValueError(f"Unsupported FitQ2 output dtype {target_dtype}")
-    for a in linears:
-        if a.in_features != k or a.out_features != n or a.s_row.device != x.device:
-            raise ValueError("Mismatched FitQ2 routed decode shape or device")
-        if a.sign_in.data_ptr() != first.sign_in.data_ptr() and not torch.equal(a.sign_in, first.sign_in):
-            raise ValueError("Routed FitQ2 matrices must share input signs")
-    mode = _fitq2_mode_and_check(x)
-    rows = x.contiguous()
-    out = x.new_empty((m, n), dtype=target_dtype)
-    if mode == "a16":
-        xh = _had(rows.half(), first.sign_in)
-        for i, a in enumerate(linears):
-            y = a._reference(xh[i:i + 1], target_dtype)
-            if a.bias is not None:
-                y.add_(a.bias)
-            out[i:i + 1].copy_(y)
-            a.dispatch_counts[mode] += 1
-        return out
-    hi, lo, q8, sx, cb16, cb8 = _get_decode_planes(x.device, m, k)
-    ext.fitq2_rot_quant_decode(rows, first.sign_in, hi, lo, q8, sx, cb16, cb8)
-    threshold = float(os.environ.get("EXL3_FITQ2_A16_MIN_BITS", "5"))
-    if not math.isfinite(threshold):
-        raise ValueError("EXL3_FITQ2_A16_MIN_BITS must be finite")
-    parts, counts = _get_gemv_workspace(x.device, 1, [first])
-    for i, a in enumerate(linears):
-        yi = out[i:i + 1]
-        ext.fitq2_gemv_wmma(
-            [a.streams_or_q], [a.s_row], [a.out_signs],
-            [a.code.code_id], [a.unit],
-            hi[i:i + 1], lo[i:i + 1], q8[i:i + 1], sx[i:i + 1], cb16[i:i + 1], cb8[i:i + 1],
-            [yi], [a.code.bits >= threshold], parts, counts,
-        )
-        if a.bias is not None:
-            yi.add_(a.bias)
-        a.dispatch_counts[mode] += 1
-    return out
 
 
 def can_fuse_fitq2_linears(linears, params=None) -> bool:

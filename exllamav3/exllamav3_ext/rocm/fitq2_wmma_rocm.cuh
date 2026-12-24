@@ -42,15 +42,6 @@ void fitq2_moe_prefill(Tensor x, Tensor token_sorted, Tensor weight_sorted, Tens
                        OptionalTensor gate_table, Tensor up_table, Tensor down_table, Tensor sign_in_gu,
                        Tensor sign_in_down, Tensor out, int num_experts, int top_k, int k_in, int interm, int h_out,
                        int act_type, float act_limit, bool allow_split_gu = true, bool allow_split_dn = true);
-// Zero-sync C++ shared GatedMLP decode + optional sigmoid-gated residual add into out_accum.
-void fitq2_shared_mlp_decode(Tensor x, OptionalTensor gate_table, Tensor up_table, Tensor down_table,
-                             Tensor sign_in_gu, Tensor sign_in_down, OptionalTensor shared_gate_w, Tensor out_accum,
-                             int k_in, int interm, int h_out, int act_type, float act_limit);
-// Monotonic scratch allocation epoch (increments whenever any MoeScratch buffer allocates/grows)
-// and upfront pool pre-reservation so graph capture can validate scratch pointer stability.
-uint64_t fitq2_moe_scratch_epoch(int device_index = -1);
-uint64_t fitq2_moe_scratch_reserve(int max_m = 0, int num_experts = 256, int top_k = 8, int max_inter = 512,
-                                   int max_k = 0, int max_h = 0, int max_gemv_slots = 0, int device_index = -1);
 // Pre-compiled dense/fused FitQ 2.0 decode GEMV plan (eliminates per-call pybind11 + scheduling overhead).
 struct Fitq2GemvPlan
 {

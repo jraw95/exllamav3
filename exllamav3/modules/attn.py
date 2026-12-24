@@ -730,6 +730,16 @@ class Attention(Module):
             not has_runtime_lora(getattr(self, "kv_proj", None), self.sink_proj)
         )
 
+    def _split_qg(self, q: torch.Tensor, bsz: int, seqlen: int):
+        if self.head_dim % 8 == 0 and q.dtype == torch.half:
+            qg = q
+            q = torch.empty((bsz, seqlen, self.num_q_heads, self.head_dim), dtype = torch.half, device = qg.device)
+            g = torch.empty((bsz, seqlen, self.num_q_heads * self.head_dim), dtype = torch.half, device = qg.device)
+            ext.deinterleave_qg(qg, q, g, self.head_dim)
+            return q, g
+        q, g = torch.chunk(q.view(bsz, seqlen, -1, self.head_dim * 2), 2, dim = -1)
+        return q, g.reshape(bsz, seqlen, -1)
+
     def project_qkv(self, x: torch.Tensor, params: dict) -> tuple:
         if isinstance(x, tuple):
             # Separate query, key and value inputs: plain projections, the bundles share one input
@@ -763,30 +773,13 @@ class Attention(Module):
             can_fuse_fitq2_linears((self.q_proj, self.k_proj, self.v_proj), params)
         ):
             q, k, v = forward_fitq2_batch([self.q_proj.inner, self.k_proj.inner, self.v_proj.inner], x)
-            if self.interleaved_gate:
-                if self.head_dim % 8 == 0 and q.dtype == torch.half:
-                    qg = q
-                    q = torch.empty((bsz, q_len, self.num_q_heads, self.head_dim), dtype = torch.half, device = qg.device)
-                    g = torch.empty((bsz, q_len, self.num_q_heads * self.head_dim), dtype = torch.half, device = qg.device)
-                    ext.deinterleave_qg(qg, q, g, self.head_dim)
-                else:
-                    q, g = torch.chunk(q.view(bsz, q_len, -1, self.head_dim * 2), 2, dim = -1)
-                    g = g.reshape(bsz, q_len, -1)
-            else:
-                g = None
+            q, g = self._split_qg(q, bsz, q_len) if self.interleaved_gate else (q, None)
             return self.finish_qkv(q, k, v, g, bsz, q_len, params, x_in)
 
         if self.multi_qg is None or bsz * q_len > 32:
             q = self.q_proj.forward(x, params)
             if self.interleaved_gate:
-                if self.head_dim % 8 == 0 and q.dtype == torch.half:
-                    qg = q
-                    q = torch.empty((bsz, q_len, self.num_q_heads, self.head_dim), dtype = torch.half, device = qg.device)
-                    g = torch.empty((bsz, q_len, self.num_q_heads * self.head_dim), dtype = torch.half, device = qg.device)
-                    ext.deinterleave_qg(qg, q, g, self.head_dim)
-                else:
-                    q, g = torch.chunk(q.view(bsz, q_len, -1, self.head_dim * 2), 2, dim = -1)
-                    g = g.reshape(bsz, q_len, -1)
+                q, g = self._split_qg(q, bsz, q_len)
             elif self.g_proj:
                 g = self.g_proj.forward(x, params)
             else:
@@ -1385,17 +1378,7 @@ class Attention(Module):
                     [self.q_proj.inner, self.k_proj.inner, self.v_proj.inner, self.qsa_indexer.index_qk_proj.inner],
                     x,
                 )
-                if self.interleaved_gate:
-                    if self.head_dim % 8 == 0 and q.dtype == torch.half:
-                        qg = q
-                        q = torch.empty((bsz, seqlen, self.num_q_heads, self.head_dim), dtype = torch.half, device = qg.device)
-                        g = torch.empty((bsz, seqlen, self.num_q_heads * self.head_dim), dtype = torch.half, device = qg.device)
-                        ext.deinterleave_qg(qg, q, g, self.head_dim)
-                    else:
-                        q, g = torch.chunk(q.view(bsz, seqlen, -1, self.head_dim * 2), 2, dim = -1)
-                        g = g.reshape(bsz, seqlen, -1)
-                else:
-                    g = None
+                q, g = self._split_qg(q, bsz, seqlen) if self.interleaved_gate else (q, None)
                 qkv_pre = self.finish_qkv(q, k, v, g, bsz, seqlen, params, (x, x))
                 qsa_q_idx = self.qsa_indexer.update_planes(
                     qsa_layer, x, self.rope, block_table, qsa_seqlens_cpu, params,

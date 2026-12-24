@@ -3732,32 +3732,13 @@ void gdp_extract_last_step_gr
     cuda_check(cudaPeekAtLastError());
 }
 
-void gdn_ba_gate_gemv
-(
-    const at::Tensor& x,
-    const at::Tensor& w_t,
-    const c10::optional<at::Tensor>& bias,
-    const at::Tensor& dt_bias,
-    const at::Tensor& a_log,
-    at::Tensor& beta,
-    at::Tensor& g,
-    const float beta_scale,
-    int num_householder,
-    bool has_lower_bound,
-    float lower_bound
-)
-{
-    gdn_ba_gate_gemv_gr(x, w_t, bias, dt_bias, a_log, beta, g, beta_scale, nullptr,
-                        num_householder, has_lower_bound, lower_bound);
-}
-
 // ---- Fused ROCm/CUDA GDN step: (1) ba GEMV + gate + causal conv1d, (2) delta rule + gated RMSNorm ----
 
 // Heterogeneous-grid fusion of gdn_ba_gate_gemv (blocks 0..ba_blocks-1) and token-major
 // causal_conv1d_update + SiLU (blocks ba_blocks..ba_blocks + conv_d_blocks*bsz - 1).
 // Both sub-kernels are completely data-independent, share 256 threads/block (BA_GEMV_WARPS*32 == CONV1D_NUM_THREADS),
 // and keep all arrays statically indexed to guarantee zero VGPR scratch spills on gfx1201.
-template <int TILE_R, typename TX, int K_MAX>
+template <int TILE_R, typename TX>
 __global__ __launch_bounds__(BA_GEMV_WARPS * 32)
 void gdn_ba_gate_conv1d_kernel
 (
@@ -3790,6 +3771,7 @@ void gdn_ba_gate_conv1d_kernel
 )
 {
     static_assert(BA_GEMV_WARPS * 32 == CONV1D_NUM_THREADS, "thread count mismatch");
+    constexpr int K_MAX = 4;
     __shared__ float partial[BA_GEMV_WARPS][TILE_R];
 
     if ((int) blockIdx.x < ba_blocks)
@@ -4129,7 +4111,7 @@ void cuda_recurrent_gated_delta_rule_norm_kernel_128
     }
 }
 
-void cuda_recurrent_gated_delta_rule_norm
+static void cuda_recurrent_gated_delta_rule_norm
 (
     const at::Tensor& mixed_qkv,
     const at::Tensor& g,
@@ -4145,15 +4127,12 @@ void cuda_recurrent_gated_delta_rule_norm
     const c10::optional<at::Tensor>& slots,
     bool history,
     const c10::optional<at::Tensor>& slots_in,
-    bool gate_sigmoid
+    bool gate_sigmoid,
+    cudaStream_t stream
 )
 {
-    const at::cuda::OptionalCUDAGuard device_guard(mixed_qkv.device());
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-
     TORCH_CHECK(!history || (slots.has_value() && slots_in.has_value()),
                 "cuda_recurrent_gated_delta_rule_norm: a speculative pass needs slots and slots_in");
-    TORCH_CHECK(mixed_qkv.dim() == 3, "cuda_recurrent_gated_delta_rule_norm: mixed_qkv must be 3D");
     const int bsz = (int) mixed_qkv.size(0);
     const int seqlen = (int) mixed_qkv.size(1);
     const int qkv_dim = (int) mixed_qkv.size(2);
@@ -4163,10 +4142,6 @@ void cuda_recurrent_gated_delta_rule_norm
                 "cuda_recurrent_gated_delta_rule_norm: invalid head counts");
     TORCH_CHECK(qkv_dim == (2 * num_k_heads + num_v_heads) * HEAD_DIM,
                 "cuda_recurrent_gated_delta_rule_norm: mixed_qkv width mismatch for 128x128 heads");
-    TORCH_CHECK(g.dim() == 3 && g.size(0) == bsz && g.size(1) == seqlen && g.size(2) == num_v_heads,
-                "cuda_recurrent_gated_delta_rule_norm: g must be [bsz, seqlen, num_v_heads]");
-    TORCH_CHECK(beta.dim() == 3 && beta.size(0) == bsz && beta.size(1) == seqlen && beta.size(2) == num_v_heads,
-                "cuda_recurrent_gated_delta_rule_norm: beta must be [bsz, seqlen, num_v_heads]");
     TORCH_CHECK(recurrent_state.dim() == 5 &&
                 recurrent_state.size(0) >= (slots.has_value() ? 1 : bsz) &&
                 recurrent_state.size(1) >= 1 &&
@@ -4180,9 +4155,6 @@ void cuda_recurrent_gated_delta_rule_norm
     TORCH_CHECK(norm_w.dim() == 1 && norm_w.size(0) == HEAD_DIM,
                 "cuda_recurrent_gated_delta_rule_norm: norm_w must be [128]");
 
-    TORCH_CHECK_DTYPE(mixed_qkv, kBFloat16);
-    TORCH_CHECK_DTYPE(g, kFloat);
-    TORCH_CHECK_DTYPE(beta, kBFloat16);
     TORCH_CHECK(recurrent_state.scalar_type() == at::kFloat || recurrent_state.scalar_type() == at::kHalf,
                 "cuda_recurrent_gated_delta_rule_norm: recurrent_state must be fp16 or fp32");
     TORCH_CHECK(z.scalar_type() == at::kFloat || z.scalar_type() == at::kBFloat16,
@@ -4193,8 +4165,7 @@ void cuda_recurrent_gated_delta_rule_norm
                 "cuda_recurrent_gated_delta_rule_norm: out_norm must be fp16 or fp32");
     TORCH_CHECK_DTYPE_OPT(slots, kInt);
     TORCH_CHECK_DTYPE_OPT(slots_in, kInt);
-    TORCH_CHECK(mixed_qkv.is_contiguous() && g.is_contiguous() && beta.is_contiguous() &&
-                recurrent_state.is_contiguous() && z.is_contiguous() && norm_w.is_contiguous() &&
+    TORCH_CHECK(recurrent_state.is_contiguous() && z.is_contiguous() && norm_w.is_contiguous() &&
                 out_norm.is_contiguous(),
                 "cuda_recurrent_gated_delta_rule_norm: tensors must be contiguous");
 
@@ -4212,8 +4183,6 @@ void cuda_recurrent_gated_delta_rule_norm
                     slots_in.value().device() == mixed_qkv.device() && slots_in.value().is_contiguous(),
                     "cuda_recurrent_gated_delta_rule_norm: slots_in must be contiguous [bsz] on same device");
     }
-
-    if (bsz == 0 || seqlen == 0) return;
 
     const bool state_half = recurrent_state.scalar_type() == at::kHalf;
     const bool z_fp32 = z.scalar_type() == at::kFloat;
@@ -4352,18 +4321,18 @@ void gdn_rocm_fused_step
     const half* wt_ptr = (const half*) ba_wt.data_ptr();
     const bool vec16 = (k % 8 == 0) && ((((uintptr_t) x_ptr | (uintptr_t) wt_ptr) & 15) == 0);
 
-    // Launch 1: fused ba_gate_gemv + causal_conv1d_update (falls back to 2 launches only if k%8 != 0).
-    if (vec16)
+    // Launch 1: fused ba_gate_gemv + causal_conv1d_update (falls back to 2 launches if k%8 != 0 or K > 4).
+    if (vec16 && K <= 4)
     {
         const bool a_log_fp32 = a_log.scalar_type() == at::kFloat;
         const bool qkv_f32 = qkv.scalar_type() == at::kFloat;
         const int conv_d_blocks = CEIL_DIVIDE(dim, CONV1D_NUM_THREADS);
         const int conv_blocks = conv_d_blocks * bsz;
 
-        #define LAUNCH_BA_CONV(TILE_R, TX, K_MAX)                                                           \
+        #define LAUNCH_BA_CONV(TILE_R, TX)                                                                  \
         {                                                                                                   \
             const int ba_blocks = CEIL_DIVIDE(rows, TILE_R) * (2 * H);                                      \
-            gdn_ba_gate_conv1d_kernel<TILE_R, TX, K_MAX><<<ba_blocks + conv_blocks, CONV1D_NUM_THREADS, 0, stream>>>( \
+            gdn_ba_gate_conv1d_kernel<TILE_R, TX><<<ba_blocks + conv_blocks, CONV1D_NUM_THREADS, 0, stream>>>( \
                 x_ptr, wt_ptr, (const half*) OPTPTR(ba_bias),                                               \
                 (const bfloat16*) dt_bias.data_ptr(), (const void*) a_log.data_ptr(), a_log_fp32,           \
                 (bfloat16*) beta.data_ptr(), (float*) g.data_ptr(),                                         \
@@ -4373,12 +4342,9 @@ void gdn_rocm_fused_step
                 (bfloat16*) conv_out.data_ptr(),                                                            \
                 dim, seqlen, state_size, K, conv_d_blocks, conv_history, conv_incremental);                 \
         }
-        #define DISPATCH_BA_CONV_K(TILE_R, TX)                                                              \
-            if (K <= 4) { LAUNCH_BA_CONV(TILE_R, TX, 4) }                                                   \
-            else        { LAUNCH_BA_CONV(TILE_R, TX, CONV1D_MAX_K) }
         #define DISPATCH_BA_CONV_TX(TILE_R)                                                                 \
-            if (qkv_f32) { DISPATCH_BA_CONV_K(TILE_R, float) }                                              \
-            else         { DISPATCH_BA_CONV_K(TILE_R, half) }
+            if (qkv_f32) { LAUNCH_BA_CONV(TILE_R, float) }                                                  \
+            else         { LAUNCH_BA_CONV(TILE_R, half) }
 
         if (rows == 1)      { DISPATCH_BA_CONV_TX(1) }
         else if (rows <= 4) { DISPATCH_BA_CONV_TX(4) }
@@ -4386,7 +4352,6 @@ void gdn_rocm_fused_step
         else                { DISPATCH_BA_CONV_TX(16) }
 
         #undef DISPATCH_BA_CONV_TX
-        #undef DISPATCH_BA_CONV_K
         #undef LAUNCH_BA_CONV
         cuda_check(cudaPeekAtLastError());
     }
@@ -4401,5 +4366,5 @@ void gdn_rocm_fused_step
     cuda_recurrent_gated_delta_rule_norm(
         conv_out, g, beta, recurrent_state, z, norm_w, out_norm,
         num_k_heads, num_v_heads, norm_eps, norm_bias,
-        slots_scan, scan_history, slots_scan_in, gate_sigmoid);
+        slots_scan, scan_history, slots_scan_in, gate_sigmoid, stream);
 }

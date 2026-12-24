@@ -129,23 +129,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("sign_in_gu"), py::arg("sign_in_down"), py::arg("out"), py::arg("num_experts"),
           py::arg("top_k"), py::arg("k_in"), py::arg("interm"), py::arg("h_out"), py::arg("act_type"),
           py::arg("act_limit"), py::arg("allow_split_gu") = true, py::arg("allow_split_dn") = true);
-    m.def("fitq2_shared_mlp_decode", &fitq2::fitq2_shared_mlp_decode,
-          py::arg("x"), py::arg("gate_table"), py::arg("up_table"), py::arg("down_table"),
-          py::arg("sign_in_gu"), py::arg("sign_in_down"), py::arg("shared_gate_w"), py::arg("out_accum"),
-          py::arg("k_in"), py::arg("interm"), py::arg("h_out"), py::arg("act_type"), py::arg("act_limit"));
-    m.def("fitq2_moe_scratch_epoch", &fitq2::fitq2_moe_scratch_epoch,
-          py::arg("device_index") = -1);
-    m.def("fitq2_moe_scratch_reserve", &fitq2::fitq2_moe_scratch_reserve,
-          py::arg("max_m") = 0, py::arg("num_experts") = 256, py::arg("top_k") = 8, py::arg("max_inter") = 512,
-          py::arg("max_k") = 0, py::arg("max_h") = 0, py::arg("max_gemv_slots") = 0, py::arg("device_index") = -1);
     py::class_<fitq2::Fitq2GemvPlan>(m, "Fitq2GemvPlan")
         .def(py::init<const fitq2::Tensors&, const fitq2::Tensors&, const fitq2::Tensors&, at::Tensor,
                       const std::vector<int>&, const std::vector<float>&, const std::vector<bool>&,
                       const std::vector<bool>&>(),
              py::arg("streams_list"), py::arg("s_row_list"), py::arg("out_signs_list"), py::arg("sign_in"),
              py::arg("code_ids"), py::arg("units"), py::arg("a16_flags"), py::arg("out_is_fp32"))
-        .def("run", &fitq2::Fitq2GemvPlan::run, py::arg("x"))
-        .def("run_into", &fitq2::Fitq2GemvPlan::run_into, py::arg("x"), py::arg("y_list"));
+        .def("run", &fitq2::Fitq2GemvPlan::run, py::arg("x"));
 #else
     const bool cuda_only = true;
     m.attr("HAS_FITQ2_ROCM_WMMA") = false;
@@ -427,17 +417,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("causal_conv1d_into_stack", &causal_conv1d_into_stack, "causal_conv1d_into_stack",
           py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg("push_slot"), py::arg("state_offset") = 0);
     m.def("gdn_ba_gemv", &gdn_ba_gemv, "gdn_ba_gemv");
-    m.def("gdn_ba_gate_gemv", &gdn_ba_gate_gemv, "gdn_ba_gate_gemv",
-          py::arg("x"), py::arg("w_t"), py::arg("bias"), py::arg("dt_bias"), py::arg("a_log"),
-          py::arg("beta"), py::arg("g"), py::arg("beta_scale"),
-          py::arg("num_householder") = 1, py::arg("has_lower_bound") = false, py::arg("lower_bound") = 0.0f);
-    m.def("cuda_recurrent_gated_delta_rule_norm", &cuda_recurrent_gated_delta_rule_norm,
-          "cuda_recurrent_gated_delta_rule_norm",
-          py::arg("mixed_qkv"), py::arg("g"), py::arg("beta"), py::arg("recurrent_state"),
-          py::arg("z"), py::arg("norm_w"), py::arg("out_norm"),
-          py::arg("num_k_heads"), py::arg("num_v_heads"), py::arg("norm_eps"), py::arg("norm_bias"),
-          py::arg("slots"), py::arg("history"), py::arg("slots_in") = py::none(),
-          py::arg("gate_sigmoid") = false);
     m.def("gdn_rocm_fused_step", &gdn_rocm_fused_step, "gdn_rocm_fused_step",
           py::arg("x"), py::arg("ba_wt"), py::arg("ba_bias"), py::arg("dt_bias"), py::arg("a_log"),
           py::arg("qkv"), py::arg("conv_state"), py::arg("conv_slots"), py::arg("conv_weight"), py::arg("conv_bias"),

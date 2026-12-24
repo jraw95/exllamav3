@@ -13,10 +13,8 @@ import torch
 
 from exllamav3.ext import exllamav3_ext as ext
 from exllamav3.loader.fitq2_manifest import load_fitq2_manifest, weights_sha256
-from exllamav3.modules.quant.fitq2_spec import (
-    FITQ2_CODES, decode_tiles_cpu, pack_signs, reconstruct_rotated_cpu,
-    reconstruct_unrotated_cpu, resolve_fitq2_code, unpack_signs, validate_s_row,
-)
+from exllamav3.modules.quant.fitq2 import LinearFITQ2
+from exllamav3.modules.quant.fitq2_spec import FITQ2_CODES, resolve_fitq2_code, validate_rotation
 
 # Independent parameters: marker, values/step, bits/step, window, value function,
 # fine width, coarse multiplier, fine multiplier, twice centre, binary32 unit.
@@ -105,12 +103,8 @@ def backend(request, device):
 
 def _check(backend, x, s, code, q, rot, override=0.0):
     marker = ORACLE[code][0]
-    tx, ts = torch.from_numpy(x.copy()), torch.from_numpy(s.copy())
+    tx, ts = torch.from_numpy(x.copy()).to(backend), torch.from_numpy(s.copy()).to(backend)
     expected = torch.from_numpy(rot.copy())
-    assert torch.equal(decode_tiles_cpu(tx, code), torch.from_numpy(q.copy()))
-    ref = reconstruct_rotated_cpu(tx, ts, marker, unit_override=override)
-    assert torch.equal(ref.view(torch.int32), expected.view(torch.int32))
-    tx, ts = tx.to(backend), ts.to(backend)
     out = torch.empty(q.shape, dtype=torch.uint8, device=backend)
     ext.fitq2_decode_tiles(tx, out, marker)
     assert torch.equal(out.cpu(), torch.from_numpy(q.copy()))
@@ -221,55 +215,36 @@ def test_invalid_native_inputs(backend):
         ext.fitq2_reconstruct_rotated(x, s, out, 2020, float("nan"))
     with pytest.raises(RuntimeError):
         ext.fitq2_reconstruct_rotated(q.reshape(16, 32), s, out, 8, 0.5)
-    with pytest.raises(ValueError):
-        reconstruct_rotated_cpu(np.zeros((16, 32), dtype=np.uint8), np.ones(16, dtype=np.float32), "plain8", unit_override=0.5)
 
 
 @pytest.mark.nogpu
-def test_signs_and_scales():
-    signs = np.ones(35)
-    signs[[1, 31, 32]] = -1
-    packed = pack_signs(signs)
-    assert packed.tolist() == [0x80000002, 1]
-    np.testing.assert_array_equal(unpack_signs(packed.view(np.int32), 35), signs)
-    packed[-1] |= 8
-    with pytest.raises(ValueError):
-        unpack_signs(packed, 35)
-    with pytest.raises(ValueError):
-        pack_signs(np.zeros(16))
-    for value in (0, -1, 2**-127, np.nan, np.inf):
+def test_signs_scales_and_rotation_validation():
+    for block, length, has_signs in ((1, 128, False), (128, 256, True), (256, 512, True)):
+        validate_rotation(block, length, has_signs)
+    for bad in ((1, 128, True), (128, 256, False), (64, 128, True), (192, 384, True),
+                (128, 192, True), (128.0, 128, True)):
         with pytest.raises(ValueError):
-            validate_s_row(np.array([value], np.float32), 1)
-    tiny = np.array([2**-24], np.float16)
+            validate_rotation(*bad)
+
+    raw = torch.zeros((128, 128), dtype=torch.uint8)
+    s_f32 = torch.ones(128, dtype=torch.float32)
+    s_f16 = torch.full((128,), 2**-24, dtype=torch.float16)
+    sgn_u32 = torch.tensor([0x80000002, 1, 0, 0], dtype=torch.uint32)
+
+    lin = LinearFITQ2(raw, s_f16, sgn_u32, sgn_u32.view(torch.int32), "plain8")
+    assert lin.s_row.dtype == torch.float32 and lin.s_row[0].item() == 2**-24
+    assert lin.sign_in.dtype == torch.int32 and lin.sign_in.view(torch.uint32).tolist() == [0x80000002, 1, 0, 0]
+
+    for bad_s in (s_f32[:-1], s_f32.double(), torch.ones(128, dtype=torch.int32)):
+        with pytest.raises(ValueError):
+            LinearFITQ2(raw, bad_s, sgn_u32, sgn_u32, "plain8")
+    for bad_sgn in (sgn_u32[:-1], sgn_u32.to(torch.int16)):
+        with pytest.raises(ValueError):
+            LinearFITQ2(raw, s_f32, bad_sgn, sgn_u32, "plain8")
     with pytest.raises(ValueError):
-        validate_s_row(tiny, 1)
-    assert validate_s_row(tiny, 1, allow_fp16=True)[0] == 2**-24
-
-
-@pytest.mark.nogpu
-@pytest.mark.parametrize("block", (128, 256))
-def test_unrotation(block):
-    rng = np.random.default_rng(block)
-    n, k = block, 2 * block
-    x = rng.integers(256, size=(n, k), dtype=np.uint8)
-    s = rng.uniform(.001, 1, n).astype(np.float32)
-    si, so = rng.choice([-1, 1], k), rng.choice([-1, 1], n)
-    got = reconstruct_unrotated_cpu(x, s, "plain8", sign_in=pack_signs(si), out_signs=pack_signs(so),
-                                    rot_in=block, rot_out=block)
-    # Recursively construct the Sylvester transform. A dense BLAS product
-    # changes the summation order at binary32 rounding boundaries.
-    def sylvester(a):
-        if a.shape[-1] == 1:
-            return a
-        left, right = map(sylvester, np.split(a, 2, axis=-1))
-        return np.concatenate((left + right, left - right), axis=-1)
-
-    rot = ((x.astype(np.float32) - 128) * s[:, None]).astype(np.float64)
-    rows = sylvester(rot.reshape(n, 2, block)).reshape(n, k) / np.sqrt(block) * si
-    want = sylvester(rows.T).T / np.sqrt(block) * so[:, None]
-    np.testing.assert_array_equal(got.view(np.int32), want.astype(np.float32).view(np.int32))
+        LinearFITQ2(raw, s_f32, sgn_u32, sgn_u32, "plain8", rot_in=256)
     with pytest.raises(ValueError):
-        reconstruct_unrotated_cpu(x, s, "plain8", rot_in=64, sign_in=pack_signs(si), rot_out=1)
+        LinearFITQ2(raw, s_f32, None, None, "plain8", rot_in=1, rot_out=1, unit=0.5)
 
 
 def _records(width):

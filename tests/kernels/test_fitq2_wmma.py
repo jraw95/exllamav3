@@ -287,8 +287,16 @@ def _act_ref(g, u, act_type):
     return torch.square(torch.relu(g.float())) * u.float()
 
 
-@pytest.mark.parametrize("bsz,act_type,gated", [(1, 0, True), (4, 1, True), (16, 2, True), (3, 0, False)])
-def test_moe_decode_parity(device, bsz, act_type, gated):
+@pytest.mark.parametrize("bsz,act_type,gated,with_shared,use_gate", [
+    (1, 0, True, False, False),
+    (4, 1, True, False, False),
+    (16, 2, True, False, False),
+    (3, 0, False, False, False),
+    (1, 0, True, True, True),
+    (4, 0, True, True, True),
+    (2, 0, True, True, False),
+])
+def test_moe_decode_parity(device, bsz, act_type, gated, with_shared, use_gate):
     e_cnt, top_k, k_in, interm = 8, 4, 512, 256
     sgn_gu = words(device, (k_in // 32,))
     sgn_dn = words(device, (interm // 32,))
@@ -299,12 +307,27 @@ def test_moe_decode_parity(device, bsz, act_type, gated):
     u_tbl = _build_tbl(ups, k_in, interm, 4.0)
     d_tbl = _build_tbl(downs, interm, k_in, 4.0)
 
+    sh_args = ()
+    if with_shared:
+        sgn_sh_gu = words(device, (k_in // 32,))
+        sgn_sh_dn = words(device, (interm // 32,))
+        sh_g = matrix(device, "fq6", interm, k_in, sgn_sh_gu)
+        sh_u = matrix(device, "fq6", interm, k_in, sgn_sh_gu)
+        sh_d = matrix(device, "fq6", k_in, interm, sgn_sh_dn)
+        gate_w = (torch.randn(k_in, 1, device=device, dtype=torch.half) / math.sqrt(k_in)) if use_gate else None
+        sh_args = (
+            _build_tbl([sh_g], k_in, interm, 5.0),
+            _build_tbl([sh_u], k_in, interm, 5.0),
+            _build_tbl([sh_d], interm, k_in, 5.0),
+            sgn_sh_gu, sgn_sh_dn, gate_w,
+        )
+
     x = torch.randn(bsz, k_in, device=device, dtype=torch.half)
     sel = torch.stack([torch.randperm(e_cnt, device=device)[:top_k] for _ in range(bsz)]).long()
     rw = torch.softmax(torch.randn(bsz, top_k, device=device), dim=-1).half()
     out = torch.empty((bsz, k_in), dtype=torch.float32, device=device)
     ext.fitq2_moe_decode(x, sel, rw, g_tbl, u_tbl, d_tbl, sgn_gu, sgn_dn, out,
-                         e_cnt, k_in, interm, k_in, act_type, 0.0)
+                         e_cnt, k_in, interm, k_in, act_type, 0.0, *sh_args)
 
     ref = torch.zeros((bsz, k_in), dtype=torch.float64, device=device)
     for b in range(bsz):
@@ -312,13 +335,14 @@ def test_moe_decode_parity(device, bsz, act_type, gated):
         for j in range(top_k):
             e = int(sel[b, j].item())
             u = reference(ups[e], xb)
-            if gated:
-                g = reference(gates[e], xb)
-                a = _act_ref(g, u, act_type).half()
-            else:
-                a = torch.nn.functional.silu(u.float()).half()
-            d = reference(downs[e], a)
-            ref[b] += d[0] * rw[b, j].double()
+            a = _act_ref(reference(gates[e], xb), u, act_type).half() if gated else torch.nn.functional.silu(u.float()).half()
+            ref[b] += reference(downs[e], a)[0] * rw[b, j].double()
+        if with_shared:
+            sa = _act_ref(reference(sh_g, xb), reference(sh_u, xb), 0).half()
+            sd = reference(sh_d, sa)[0]
+            if use_gate:
+                sd = sd * torch.sigmoid((xb.float() @ gate_w.float())).double()[0, 0]
+            ref[b] += sd
     assert relative(out, ref) < 1.5e-2
 
 
@@ -364,81 +388,6 @@ def test_moe_prefill_parity(device):
     assert relative(out, ref) < 1.5e-2
 
 
-@pytest.mark.parametrize("use_gate", [False, True])
-def test_shared_mlp_decode_parity(device, use_gate):
-    bsz, k_in, interm = 4, 512, 256
-    sgn_gu = words(device, (k_in // 32,))
-    sgn_dn = words(device, (interm // 32,))
-    g = matrix(device, "fq6", interm, k_in, sgn_gu)
-    u = matrix(device, "fq6", interm, k_in, sgn_gu)
-    d = matrix(device, "fq6", k_in, interm, sgn_dn)
-    g_tbl = _build_tbl([g], k_in, interm, 5.0)
-    u_tbl = _build_tbl([u], k_in, interm, 5.0)
-    d_tbl = _build_tbl([d], interm, k_in, 5.0)
-
-    x = torch.randn(bsz, k_in, device=device, dtype=torch.half)
-    base = torch.randn(bsz, k_in, device=device, dtype=torch.float32)
-    out = base.clone()
-    gate_w = (torch.randn(k_in, 1, device=device, dtype=torch.half) / math.sqrt(k_in)) if use_gate else None
-    ext.fitq2_shared_mlp_decode(x, g_tbl, u_tbl, d_tbl, sgn_gu, sgn_dn, gate_w, out,
-                                k_in, interm, k_in, 0, 0.0)
-
-    a = _act_ref(reference(g, x), reference(u, x), 0).half()
-    y_ref = reference(d, a)
-    if use_gate:
-        scale = torch.sigmoid((x.float() @ gate_w.float())).double()
-        y_ref = y_ref * scale
-    ref = base.double() + y_ref
-    assert relative(out, ref) < 1.5e-3
-
-
-@pytest.mark.parametrize("bsz,use_gate", [(1, True), (4, True), (2, False)])
-def test_moe_decode_fused_shared_parity(device, bsz, use_gate):
-    e_cnt, top_k, k_in, interm = 8, 4, 512, 256
-    sgn_gu = words(device, (k_in // 32,))
-    sgn_dn = words(device, (interm // 32,))
-    sgn_sh_gu = words(device, (k_in // 32,))
-    sgn_sh_dn = words(device, (interm // 32,))
-    gates = [matrix(device, "fq3p5", interm, k_in, sgn_gu) for _ in range(e_cnt)]
-    ups = [matrix(device, "fq3p5", interm, k_in, sgn_gu) for _ in range(e_cnt)]
-    downs = [matrix(device, "fq4p5", k_in, interm, sgn_dn) for _ in range(e_cnt)]
-    sh_g = matrix(device, "fq6", interm, k_in, sgn_sh_gu)
-    sh_u = matrix(device, "fq6", interm, k_in, sgn_sh_gu)
-    sh_d = matrix(device, "fq6", k_in, interm, sgn_sh_dn)
-
-    g_tbl = _build_tbl(gates, k_in, interm, 4.0)
-    u_tbl = _build_tbl(ups, k_in, interm, 4.0)
-    d_tbl = _build_tbl(downs, interm, k_in, 4.0)
-    sh_g_tbl = _build_tbl([sh_g], k_in, interm, 5.0)
-    sh_u_tbl = _build_tbl([sh_u], k_in, interm, 5.0)
-    sh_d_tbl = _build_tbl([sh_d], interm, k_in, 5.0)
-
-    x = torch.randn(bsz, k_in, device=device, dtype=torch.half)
-    sel = torch.stack([torch.randperm(e_cnt, device=device)[:top_k] for _ in range(bsz)]).long()
-    rw = torch.softmax(torch.randn(bsz, top_k, device=device), dim=-1).half()
-    gate_w = (torch.randn(k_in, 1, device=device, dtype=torch.half) / math.sqrt(k_in)) if use_gate else None
-    out = torch.empty((bsz, k_in), dtype=torch.float32, device=device)
-    ext.fitq2_moe_decode(
-        x, sel, rw, g_tbl, u_tbl, d_tbl, sgn_gu, sgn_dn, out,
-        e_cnt, k_in, interm, k_in, 0, 0.0,
-        sh_g_tbl, sh_u_tbl, sh_d_tbl, sgn_sh_gu, sgn_sh_dn, gate_w,
-    )
-
-    ref = torch.zeros((bsz, k_in), dtype=torch.float64, device=device)
-    for b in range(bsz):
-        xb = x[b:b + 1]
-        for j in range(top_k):
-            e = int(sel[b, j].item())
-            a = _act_ref(reference(gates[e], xb), reference(ups[e], xb), 0).half()
-            ref[b] += reference(downs[e], a)[0] * rw[b, j].double()
-        sa = _act_ref(reference(sh_g, xb), reference(sh_u, xb), 0).half()
-        sd = reference(sh_d, sa)[0]
-        if use_gate:
-            sd = sd * torch.sigmoid((xb.float() @ gate_w.float())).double()[0, 0]
-        ref[b] += sd
-    assert relative(out, ref) < 1.5e-2
-
-
 def test_reconstruct_columns_parity(device):
     a = matrix(device, "fq6", 512, 384)
     cols = torch.tensor([0, 7, 127, 128, 255, 384, 511, 13], dtype=torch.long, device=device)
@@ -448,45 +397,6 @@ def test_reconstruct_columns_parity(device):
     y_ref = reference(a, x)[:, cols]
     y_sub = x.float() @ w_cols.float()
     assert relative(y_sub, y_ref) < 2e-3
-
-
-@pytest.mark.parametrize("R", [2, 4, 8, 12, 16])
-@pytest.mark.parametrize("fold,use_post", [(False, True), (True, True), (False, False)])
-def test_gr_mix_rocm_wmma_parity(device, R, fold, use_post):
-    H, D, LR = 4, 512, 64
-    M = LR + (H if use_post else 0)
-    streams = torch.randn(R, H, D, device=device, dtype=torch.float32) * 0.5
-    w_raw = torch.randn(H * D, device=device, dtype=torch.half) * 0.1
-    w_h = (w_raw.float() + 1.0).half().contiguous()
-    fn = (torch.randn(M, H * D, device=device, dtype=torch.half) / math.sqrt(H * D)).contiguous()
-    up = (torch.randn(H * D, LR, device=device, dtype=torch.half) / math.sqrt(LR)).contiguous()
-    upx = up.view(H, D // 4, 4, LR).permute(0, 1, 3, 2).contiguous()
-    eps = 1e-6
-
-    s_ref = streams.clone()
-    y_prev = (torch.randn(R, D, device=device, dtype=torch.half) * 0.3) if fold else None
-    post_prev = (torch.rand(R, H, device=device, dtype=torch.float32) * 2.0) if fold else None
-    if fold:
-        s_ref = s_ref + post_prev.unsqueeze(-1) * y_prev.float().unsqueeze(-2)
-
-    normed = s_ref * torch.rsqrt(s_ref.pow(2).mean(-1, keepdim=True) + eps) * w_h.float().view(H, D)
-    flat = normed.flatten(-2)
-    t = torch.nn.functional.silu((flat @ fn[:LR].float().T) / H)
-    g = t @ up.float().T
-    mixed_ref = (torch.sigmoid(g).view(R, H, D) * normed).mean(dim=-2)
-    post_ref = (2.0 * torch.sigmoid((flat @ fn[LR:].float().T) / H)) if use_post else None
-
-    s_test = streams.clone()
-    dots = torch.empty((R, M + 1, H), dtype=torch.float32, device=device)
-    post_out = torch.empty((R, H), dtype=torch.float32, device=device) if use_post else None
-    mixed_out = torch.empty((R, D), dtype=torch.half, device=device)
-    ext.gr_mix(s_test, None, fn, upx, w_h, eps, dots, post_out, mixed_out, y_prev, post_prev)
-
-    assert relative(mixed_out, mixed_ref.double()) < 5e-3
-    if use_post:
-        assert relative(post_out, post_ref.double()) < 5e-3
-    if fold:
-        assert relative(s_test, s_ref.double()) < 1e-5
 
 
 @pytest.mark.parametrize("m", [1, 4, 8, 16])

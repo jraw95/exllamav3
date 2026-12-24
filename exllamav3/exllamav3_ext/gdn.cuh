@@ -235,42 +235,6 @@ void gdn_ba_gate_gemv_gr
     float lower_bound = 0.0f
 );
 
-void gdn_ba_gate_gemv
-(
-    const at::Tensor& x,
-    const at::Tensor& w_t,
-    const c10::optional<at::Tensor>& bias,
-    const at::Tensor& dt_bias,
-    const at::Tensor& a_log,
-    at::Tensor& beta,
-    at::Tensor& g,
-    const float beta_scale,
-    int num_householder = 1,
-    bool has_lower_bound = false,
-    float lower_bound = 0.0f
-);
-
-// Fused recurrent gated delta rule + GatedRMSNorm (silu gate, groups=1, gate_first=false) for 128x128 heads:
-// eliminates intermediate core_attn_out global write/read and the gated_rms_norm kernel launch.
-void cuda_recurrent_gated_delta_rule_norm
-(
-    const at::Tensor& mixed_qkv,            // [bsz, seqlen, 2*Nk*128 + Nv*128] bf16
-    const at::Tensor& g,                    // [bsz, seqlen, Nv] fp32
-    const at::Tensor& beta,                 // [bsz, seqlen, Nv] bf16
-    at::Tensor& recurrent_state,            // [num_rows, history_stride, Nv, 128, 128] fp16 or fp32
-    const at::Tensor& z,                    // [bsz, seqlen, Nv, 128] (or flat) fp32 or bf16
-    const at::Tensor& norm_w,               // [128] fp32 or bf16
-    at::Tensor& out_norm,                   // [bsz, seqlen, Nv*128] (or 4D) fp16 or fp32
-    int num_k_heads,
-    int num_v_heads,
-    float norm_eps,
-    float norm_bias,
-    const c10::optional<at::Tensor>& slots,
-    bool history,
-    const c10::optional<at::Tensor>& slots_in = c10::nullopt,
-    bool gate_sigmoid = false
-);
-
 // Single-call fused GDN step for split-projection 128x128 GDN on ROCm/CUDA (seqlen <= 32, P=1):
 //   Launch 1: gdn_ba_gate_conv1d_kernel (ba GEMV + beta/g gate + token-major causal conv1d + SiLU)
 //   Launch 2: cuda_recurrent_gated_delta_rule_norm_kernel_128 (delta rule + fused gated RMSNorm)
