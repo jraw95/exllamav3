@@ -1,4 +1,5 @@
 from __future__ import annotations
+import os
 from typing_extensions import override
 import torch
 import weakref
@@ -319,6 +320,11 @@ class DFlash2Model(Model):
         self.input_layer.embed_modules = embed_modules
         self.attached_model = weakref.ref(target)
         self.input_layer.attached_model = weakref.ref(target)
+        qmode = os.environ.get("EXL3_DFLASH2_QUANT", "0").strip().lower()
+        if qmode in ("1", "int8", "plain8", "plain8_split", "plain8_a8", "w8", "w8a8"):
+            from ..modules.quant.fitq2 import quantize_model_linears_plain8
+            allow_split = qmode not in ("plain8_a8", "w8a8")
+            quantize_model_linears_plain8(self, allow_split=allow_split)
 
 
     def project_target_hidden(

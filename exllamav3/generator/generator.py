@@ -24,7 +24,7 @@ from .job import Job
 from .pagetable import prev_ids
 from .filter import Filter
 from concurrent.futures import ThreadPoolExecutor
-from .sampler import Sampler, ArgmaxSampler, CustomSampler, SS_Argmax
+from .sampler import Sampler, CustomSampler, SS_Argmax
 from .sampler.custom import SS_Fused
 from .visualizer import CacheVisualizer
 import time
@@ -47,28 +47,18 @@ _NO_OVERLAP_DFLASH_KV = os.environ.get("EXL3_NO_OVERLAP_DFLASH_KV", "0") not in 
 
 def _is_plain_greedy_sampler(sampler) -> bool:
     """True iff `sampler` is an unmodified greedy/argmax sampler with no penalties, biases, or filters."""
-    if not isinstance(sampler, CustomSampler):
+    if not isinstance(sampler, CustomSampler) or type(sampler).forward is not CustomSampler.forward:
         return False
-    if type(sampler).forward is not CustomSampler.forward:
-        return False
-    if isinstance(sampler, ArgmaxSampler):
-        steps = getattr(sampler, "steps", None)
-        if not steps:
-            return True
     steps = getattr(sampler, "steps", None)
     if not steps or len(steps) != 1:
         return False
     step = steps[0]
-    if type(step) is SS_Argmax:
-        return True
-    if type(step) is SS_Fused and step.mode == SS_Fused.MODE_GREEDY:
-        return True
-    return False
+    return type(step) is SS_Argmax or (type(step) is SS_Fused and step.mode == SS_Fused.MODE_GREEDY)
 
 
 def _can_batch_greedy(job) -> bool:
     """True iff `job` can replace W per-position receive_logits calls with one batched argmax."""
-    if _NO_BATCH_GREEDY or os.environ.get("EXL3_NO_BATCH_GREEDY", "0") not in ("0", ""):
+    if _NO_BATCH_GREEDY:
         return False
     if not _is_plain_greedy_sampler(job.sampler):
         return False
@@ -2229,10 +2219,7 @@ class Generator:
                 preprojected_dflash, verify_event = self._maybe_overlap_dflash_projection(
                     p_export_states, batch_logits.device
                 )
-                if verify_event is not None:
-                    self._sync_verify_pass(batch_logits.device, verify_event)
-                else:
-                    self._sync_verify_pass(batch_logits.device)
+                self._sync_verify_pass(batch_logits.device, verify_event)
                 # The sampled tokens are the next forward's inputs
                 self.model.prefetch_tokens([t for _, _, s in launched for t in s[0].view(-1).tolist()])
 
@@ -2321,25 +2308,18 @@ class Generator:
                     len(greedy_rows) == batch_size
                     and all(r == idx and a == idx for idx, (r, a, _, _) in enumerate(greedy_rows))
                 )
-                if all_contiguous:
-                    arg_ids = torch.argmax(batch_logits[:batch_size, :W, :vlim], dim = -1)
+                groups = [(0, batch_size, 0, greedy_rows)] if all_contiguous else [
+                    (r, r + 1, a, [(r, a, job, rng_state)]) for r, a, job, rng_state in greedy_rows
+                ]
+                for r0, r1, a0, items in groups:
+                    arg_ids = torch.argmax(batch_logits[a0:a0 + (r1 - r0), :W, :vlim], dim = -1)
                     if arg_ids.is_cuda:
-                        pinned_w[:batch_size, :W].copy_(arg_ids, non_blocking = True)
-                        tok_buf = pinned_w[:batch_size, :W]
+                        pinned_w[r0:r1, :W].copy_(arg_ids, non_blocking = True)
+                        tok_buf = pinned_w[r0:r1, :W]
                     else:
                         tok_buf = arg_ids
-                    for r, _, job, rng_state in greedy_rows:
-                        staged = [((tok_buf[r:r + 1, i:i + 1], None, None, None), False) for i in range(W)]
-                        staged_jobs[id(job)] = (staged, rng_state)
-                else:
-                    for r, a, job, rng_state in greedy_rows:
-                        arg_ids = torch.argmax(batch_logits[a:a + 1, :W, :vlim], dim = -1)
-                        if arg_ids.is_cuda:
-                            pinned_w[r:r + 1, :W].copy_(arg_ids, non_blocking = True)
-                            tok_buf = pinned_w[r:r + 1, :W]
-                        else:
-                            tok_buf = arg_ids
-                        staged = [((tok_buf[:, i:i + 1], None, None, None), False) for i in range(W)]
+                    for idx_in_buf, (_, _, job, rng_state) in enumerate(items):
+                        staged = [((tok_buf[idx_in_buf:idx_in_buf + 1, i:i + 1], None, None, None), False) for i in range(W)]
                         staged_jobs[id(job)] = (staged, rng_state)
 
             # Overlap DFlash fixed-width tap projection ahead of host sync (runs on GPU during accept walk)
@@ -2347,10 +2327,7 @@ class Generator:
                 p_export_states, batch_logits.device
             )
             # Also with nothing staged: the serial walk below waits for this pass anyway
-            if verify_event is not None:
-                self._sync_verify_pass(batch_logits.device, verify_event)
-            else:
-                self._sync_verify_pass(batch_logits.device)
+            self._sync_verify_pass(batch_logits.device, verify_event)
             for idx, (job, a, b) in enumerate(zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:])):
                 if a == b: continue
                 job_logits = batch_logits[a:b, :, :]

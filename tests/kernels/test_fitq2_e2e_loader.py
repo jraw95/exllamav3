@@ -17,7 +17,7 @@ from exllamav3.loader.fitq2_manifest import weights_sha256
 from exllamav3.modules.block_sparse_mlp import BlockSparseMLP
 from exllamav3.modules.linear import Linear
 from exllamav3.modules.mlp import GatedMLP
-from exllamav3.modules.quant.fitq2 import forward_fitq2_batch, forward_fitq2_routed_decode
+from exllamav3.modules.quant.fitq2 import forward_fitq2_batch
 from exllamav3.modules.quant.fitq2_spec import resolve_fitq2_code
 from exllamav3.util.backend import gfx_arch
 
@@ -26,6 +26,8 @@ _ST_DTYPE = {
     torch.uint8: "U8",
     torch.int32: "I32",
     torch.uint32: "U32",
+    torch.int64: "I64",
+    torch.float8_e4m3fn: "F8_E4M3",
     torch.float16: "F16",
     torch.bfloat16: "BF16",
     torch.float32: "F32",
@@ -332,14 +334,6 @@ def test_fitq2_block_sparse_mlp_gpu(tmp_path, gpu_device, monkeypatch):
             assert y_int8.shape == y_a16.shape == (1, m, 256)
             assert y_int8.dtype == torch.float
             assert err < 0.025, f"BlockSparseMLP m={m} err={err}"
-
-        # Also verify forward_fitq2_routed_decode directly matches individual forwards
-        a = torch.randn(4, 128, dtype=torch.half, device=gpu_device)
-        monkeypatch.setenv("EXL3_FITQ2_STRICT_INT8", "1")
-        monkeypatch.setenv("EXL3_FITQ2_MODE", "int8")
-        routed = forward_fitq2_routed_decode([d.inner for d in moe.downs], a, out_dtype=torch.float)
-        indiv = torch.cat([d.inner(a[i:i + 1], out_dtype=torch.float) for i, d in enumerate(moe.downs)], dim=0)
-        assert torch.equal(routed, indiv)
     finally:
         stc.close()
 
@@ -358,19 +352,7 @@ def test_ngram_embedding_fp8_weight_scale_cpu(tmp_path):
         "ple.ngram_heads_vocab_sizes": torch.tensor([4, 4], dtype=torch.int64),
         "ple.layer_multipliers": torch.tensor([1, 3], dtype=torch.int64),
     }
-    header = {}
-    chunks = []
-    off = 0
-    dt_map = {torch.float8_e4m3fn: "F8_E4M3", torch.bfloat16: "BF16", torch.int64: "I64"}
-    for name in sorted(st_tensors):
-        t = st_tensors[name].contiguous()
-        raw = bytes(t.view(torch.uint8).numpy().tobytes())
-        header[name] = {"dtype": dt_map[t.dtype], "shape": list(t.shape), "data_offsets": [off, off + len(raw)]}
-        chunks.append(raw)
-        off += len(raw)
-    hb = json.dumps(header, separators=(",", ":")).encode("utf-8")
-    hb += b" " * ((8 - len(hb) % 8) % 8)
-    (tmp_path / "model.safetensors").write_bytes(struct.pack("<Q", len(hb)) + hb + b"".join(chunks))
+    _write_safetensors(tmp_path / "model.safetensors", st_tensors)
 
     stc = SafetensorsCollection(str(tmp_path), load_method="python")
     try:

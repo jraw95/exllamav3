@@ -1,4 +1,4 @@
-"""Parity and rewind tests for fused ROCm GDN step and MoeScratch epoch/reservation."""
+"""Parity and rewind tests for fused ROCm GDN step."""
 
 from __future__ import annotations
 
@@ -14,9 +14,6 @@ from exllamav3.modules.gated_delta_net import GatedDeltaNet, GDNLayerState, GDNS
 from exllamav3.modules.gated_rmsnorm import GatedRMSNorm
 from exllamav3.modules.linear import Linear
 from exllamav3.modules.quant import LinearFP16
-from exllamav3.modules.quant.fitq2 import LinearFITQ2
-from exllamav3.modules.quant.fitq2_spec import FITQ2_CODES
-from exllamav3.util.backend import gfx_arch
 
 
 def _make_fp16_linear(device: torch.device, key: str, in_f: int, out_f: int, out_dtype: torch.dtype,
@@ -237,10 +234,13 @@ def test_gdn_rocm_fused_step_kernel_parity(device, bsz, seqlen, save_history, st
 @pytest.mark.parametrize("bsz", [1, 4, 8, 16])
 @pytest.mark.parametrize("seqlen", [1, 8, 16])
 @pytest.mark.parametrize("save_history", [False, True])
+@pytest.mark.parametrize("gate_activation", ["silu", "sigmoid"])
 @torch.inference_mode()
-def test_gdn_module_forward_and_rewind_parity(device, monkeypatch, bsz, seqlen, save_history):
+def test_gdn_module_forward_and_rewind_parity(device, monkeypatch, bsz, seqlen, save_history, gate_activation):
     """Full GatedDeltaNet.forward A/B parity (EXL3_GDN_ROCM_FUSED=1 vs 0) + rewind() parity."""
-    mod = _make_gdn_module(device, hidden_size = 256, num_k_heads = 4, num_v_heads = 32, seed = 42)
+    mod = _make_gdn_module(device, hidden_size = 256, num_k_heads = 4, num_v_heads = 32,
+                           seed = 42 if gate_activation == "silu" else 99)
+    mod.norm.gate_activation = gate_activation
     gen = torch.Generator(device = "cpu").manual_seed(2000 + bsz * 17 + seqlen)
     x = (torch.randn((bsz, seqlen, mod.hidden_size), generator = gen) * 0.5).to(
         device = device, dtype = torch.half).contiguous()
@@ -254,10 +254,18 @@ def test_gdn_module_forward_and_rewind_parity(device, monkeypatch, bsz, seqlen, 
     monkeypatch.setenv("EXL3_GDN_ROCM_FUSED", "0")
     y_unfused = mod.forward(x, params_unfused)
 
+    calls = 0
+    orig = ext.gdn_rocm_fused_step
+    def counting(*a, **kw):
+        nonlocal calls
+        calls += 1
+        return orig(*a, **kw)
+    monkeypatch.setattr(ext, "gdn_rocm_fused_step", counting)
     monkeypatch.setenv("EXL3_GDN_ROCM_FUSED", "1")
     y_fused = mod.forward(x, params_fused)
     torch.cuda.synchronize(device)
 
+    assert calls == 1, f"Expected fused GDN kernel to fire for {gate_activation} gate, got {calls} calls"
     out_diff = (y_fused.float() - y_unfused.float()).abs().max().item()
     out_rel = ((y_fused.float() - y_unfused.float()).norm() / y_unfused.float().norm().clamp_min(1e-6)).item()
     rec_diff = (rsl_fused.recurrent_state.float() - rsl_unfused.recurrent_state.float()).abs().max().item()
@@ -298,129 +306,3 @@ def test_gdn_module_forward_and_rewind_parity(device, monkeypatch, bsz, seqlen, 
             live_ref = rsl_ref.recurrent_state[states_ref[i].base_row()]
             p_diff = (live_fus.float() - live_ref.float()).abs().max().item()
             assert p_diff < 1e-3, f"rewound state vs prefix pass diff {p_diff} at slot {i}"
-
-
-@pytest.mark.parametrize("seqlen", [1, 8, 16])
-@pytest.mark.parametrize("save_history", [False, True])
-@torch.inference_mode()
-def test_gdn_module_sigmoid_gate_parity(device, monkeypatch, seqlen, save_history):
-    """Qwen4 uses gate_activation='sigmoid' on GatedRMSNorm; verify fused GDN fires and matches unfused."""
-    mod = _make_gdn_module(device, hidden_size = 256, num_k_heads = 4, num_v_heads = 32, seed = 99)
-    mod.norm.gate_activation = "sigmoid"
-    gen = torch.Generator(device = "cpu").manual_seed(3000 + seqlen)
-    x = (torch.randn((1, seqlen, mod.hidden_size), generator = gen) * 0.5).to(
-        device = device, dtype = torch.half).contiguous()
-
-    max_hist = max(16, seqlen)
-    rsl_unfused, _, params_unfused = _make_state_and_params(mod, device, 1, max_hist, torch.half, save_history, seed = 888)
-    rsl_fused, _, params_fused = _make_state_and_params(mod, device, 1, max_hist, torch.half, save_history, seed = 888)
-
-    monkeypatch.setenv("EXL3_GDN_ROCM_FUSED", "0")
-    y_unfused = mod.forward(x, params_unfused)
-
-    calls = 0
-    orig = ext.gdn_rocm_fused_step
-    def counting(*a, **kw):
-        nonlocal calls
-        calls += 1
-        return orig(*a, **kw)
-    monkeypatch.setattr(ext, "gdn_rocm_fused_step", counting)
-    monkeypatch.setenv("EXL3_GDN_ROCM_FUSED", "1")
-    y_fused = mod.forward(x, params_fused)
-    torch.cuda.synchronize(device)
-
-    assert calls == 1, f"Expected fused GDN kernel to fire for sigmoid gate, got {calls} calls"
-    out_diff = (y_fused.float() - y_unfused.float()).abs().max().item()
-    out_rel = ((y_fused.float() - y_unfused.float()).norm() / y_unfused.float().norm().clamp_min(1e-6)).item()
-    rec_diff = (rsl_fused.recurrent_state.float() - rsl_unfused.recurrent_state.float()).abs().max().item()
-    assert out_diff < 5e-3 and out_rel < 1e-3, f"sigmoid output diff {out_diff}, rel {out_rel}"
-    assert rec_diff < 1e-3, f"sigmoid recurrent_state diff {rec_diff}"
-    assert torch.equal(rsl_fused.conv_state, rsl_unfused.conv_state)
-
-
-def _make_fitq2_linear(device: torch.device, k: int, n: int, code_name: str = "fq4",
-                       sign_in: torch.Tensor | None = None) -> LinearFITQ2:
-    code = FITQ2_CODES[code_name]
-    src = torch.randint(-(1 << 31), 1 << 31, (k // 16, n // 16, code.words), dtype = torch.int32, device = device)
-    scale = (0.5 + torch.rand(n, device = device)) / math.sqrt(k)
-    if sign_in is None:
-        sign_in = torch.randint(-(1 << 31), 1 << 31, (k // 32,), dtype = torch.int32, device = device)
-    out_signs = torch.randint(-(1 << 31), 1 << 31, (n // 32,), dtype = torch.int32, device = device)
-    return LinearFITQ2(src, scale, sign_in, out_signs, code_name, rot_in = 128, rot_out = 128, out_dtype = torch.half)
-
-
-@torch.inference_mode()
-def test_fitq2_moe_scratch_reserve_and_epoch(device):
-    """MoeScratch pre-reservation keeps fitq2_moe_scratch_epoch() stable across decode/verify ops."""
-    if not (torch.version.hip and getattr(ext, "HAS_FITQ2_ROCM_WMMA", False) and gfx_arch(device) == "gfx1201"):
-        pytest.skip("Requires R9700 (gfx1201) with FitQ2 ROCm WMMA")
-
-    dev_idx = device.index if device.index is not None else 0
-    ep0 = ext.fitq2_moe_scratch_epoch(dev_idx)
-    assert isinstance(ep0, int) and ep0 >= 0
-
-    # Reserve for M <= 16, 16 experts, top_k=4, interm=256 (defaults max_k/max_h >= 4096)
-    ep1 = ext.fitq2_moe_scratch_reserve(16, 16, 4, 256, 512, 512, 1024, dev_idx)
-    assert ep1 >= ep0
-    assert ext.fitq2_moe_scratch_epoch(dev_idx) == ep1
-
-    # Re-reserving with identical or smaller bounds must be a no-op (zero reallocations -> same epoch).
-    ep2 = ext.fitq2_moe_scratch_reserve(8, 16, 4, 256, 512, 512, 1024, dev_idx)
-    assert ep2 == ep1
-    assert ext.fitq2_moe_scratch_epoch(dev_idx) == ep1
-
-    # Running Fitq2GemvPlan + fitq2_moe_decode (bsz=1 and bsz=8) + fitq2_shared_mlp_decode within reserved bounds
-    # must NOT grow MoeScratch or bump epoch.
-    k_in, interm, h_out, num_experts, top_k = 512, 256, 512, 16, 4
-    sign_gu = torch.randint(-(1 << 31), 1 << 31, (k_in // 32,), dtype = torch.int32, device = device)
-    sign_dn = torch.randint(-(1 << 31), 1 << 31, (interm // 32,), dtype = torch.int32, device = device)
-
-    lin = _make_fitq2_linear(device, k_in, h_out, "fq4", sign_in = sign_gu)
-    plan = ext.Fitq2GemvPlan(
-        [lin.streams_or_q], [lin.s_row], [lin.out_signs], lin.sign_in,
-        [lin.code.code_id], [lin.unit], [False], [False],
-    )
-    for m in (1, 8, 16):
-        x = torch.randn((m, k_in), dtype = torch.half, device = device)
-        _ = plan.run(x)
-    assert ext.fitq2_moe_scratch_epoch(dev_idx) == ep1
-
-    gates = [_make_fitq2_linear(device, k_in, interm, "fq4", sign_in = sign_gu) for _ in range(num_experts)]
-    ups = [_make_fitq2_linear(device, k_in, interm, "fq4", sign_in = sign_gu) for _ in range(num_experts)]
-    downs = [_make_fitq2_linear(device, interm, h_out, "fq4", sign_in = sign_dn) for _ in range(num_experts)]
-
-    def _tbl(ms, k, n):
-        return ext.fitq2_build_expert_table(
-            [m.streams_or_q for m in ms], [m.s_row for m in ms], [m.out_signs for m in ms],
-            [m.code.code_id for m in ms], [m.unit for m in ms], [False] * len(ms), k, n,
-        )
-
-    g_tbl = _tbl(gates, k_in, interm)
-    u_tbl = _tbl(ups, k_in, interm)
-    d_tbl = _tbl(downs, interm, h_out)
-    sh_g = _tbl([gates[0]], k_in, interm)
-    sh_u = _tbl([ups[0]], k_in, interm)
-    sh_d = _tbl([downs[0]], interm, h_out)
-    sh_gw = torch.randn((k_in,), dtype = torch.half, device = device)
-
-    for bsz in (1, 8, 16):
-        x = torch.randn((bsz, k_in), dtype = torch.half, device = device)
-        sel = torch.randint(0, num_experts, (bsz, top_k), dtype = torch.long, device = device)
-        rw = torch.softmax(torch.randn((bsz, top_k), dtype = torch.float, device = device), dim = -1)
-        out = torch.zeros((bsz, h_out), dtype = torch.float, device = device)
-        ext.fitq2_moe_decode(
-            x, sel, rw, g_tbl, u_tbl, d_tbl, sign_gu, sign_dn, out,
-            num_experts, k_in, interm, h_out, 0, 0.0,
-            sh_g, sh_u, sh_d, sign_gu, sign_dn, sh_gw,
-        )
-        ext.fitq2_shared_mlp_decode(
-            x, sh_g, sh_u, sh_d, sign_gu, sign_dn, sh_gw, out,
-            k_in, interm, h_out, 0, 0.0,
-        )
-    torch.cuda.synchronize(device)
-    assert ext.fitq2_moe_scratch_epoch(dev_idx) == ep1, "MoeScratch epoch changed inside reserved bounds"
-
-    # Growing beyond the reserved envelope MUST strictly increment epoch.
-    ep3 = ext.fitq2_moe_scratch_reserve(64, 256, 8, 512, 4096, 4096, 2048, dev_idx)
-    assert ep3 > ep1
-    assert ext.fitq2_moe_scratch_epoch(dev_idx) == ep3

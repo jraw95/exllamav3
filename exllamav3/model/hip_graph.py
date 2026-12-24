@@ -1,9 +1,9 @@
 from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass
-import inspect
 import logging
 import os
+import weakref
 import torch
 
 from ..modules.hyperconnections import hc_flush
@@ -12,23 +12,15 @@ from ..util.tensor import g_tensor_cache
 
 logger = logging.getLogger(__name__)
 
-_GRAPH_CTX_HAS_ERROR_MODE: bool | None = None
-
 
 def is_draft_graph_enabled() -> bool:
-    """Opt-in switch for 5-layer DFlash/DFlash2 draft forward HIP/CUDA Graph capture (default off)."""
+    """Opt-in switch for DFlash/DFlash2 draft forward HIP/CUDA Graph capture (default off)."""
     v = os.environ.get("EXL3_ROCM_DRAFT_GRAPH", "0")
     return v not in ("", "0", "false", "False")
 
 
 def exl3_graphs_enabled() -> bool:
-    """
-    Mirror graph.cu's EXL3_GRAPHS semantics:
-      - ROCm: disabled unless EXL3_GRAPHS=1*
-      - CUDA: enabled unless EXL3_GRAPHS=0*
-    DraftHipGraphCache declines capture whenever C++ EXL3_GRAPHS is active so we never nest
-    captures or mix pools.
-    """
+    """Mirror graph.cu EXL3_GRAPHS semantics (ROCm: off unless 1*; CUDA: on unless 0*)."""
     v = os.environ.get("EXL3_GRAPHS")
     if getattr(torch.version, "hip", None) is not None:
         return v is not None and v.startswith("1")
@@ -36,32 +28,14 @@ def exl3_graphs_enabled() -> bool:
 
 
 def _make_graph_capture_ctx(graph: torch.cuda.CUDAGraph, pool, stream: torch.cuda.Stream):
-    global _GRAPH_CTX_HAS_ERROR_MODE
-    if _GRAPH_CTX_HAS_ERROR_MODE is None:
-        try:
-            sig = inspect.signature(torch.cuda.graph.__init__)
-            _GRAPH_CTX_HAS_ERROR_MODE = "capture_error_mode" in sig.parameters
-        except (TypeError, ValueError):
-            _GRAPH_CTX_HAS_ERROR_MODE = False
-    if _GRAPH_CTX_HAS_ERROR_MODE:
-        try:
-            return torch.cuda.graph(
-                graph,
-                pool = pool,
-                stream = stream,
-                capture_error_mode = "thread_local",
-            )
-        except TypeError:
-            _GRAPH_CTX_HAS_ERROR_MODE = False
-    return torch.cuda.graph(graph, pool = pool, stream = stream)
+    try:
+        return torch.cuda.graph(graph, pool = pool, stream = stream, capture_error_mode = "thread_local")
+    except TypeError:
+        return torch.cuda.graph(graph, pool = pool, stream = stream)
 
 
 def _snapshot_dynamic_scratch_ptrs(device: torch.device) -> tuple[tuple, ...]:
-    """Snapshot data pointers of dynamic g_tensor_cache.get_scratch() buffers on `device`."""
-    ptrs = []
-    for k, (_, v) in g_tensor_cache.cache.items():
-        if k[0] == device and k[1] is None:
-            ptrs.append((k, v.data_ptr()))
+    ptrs = [(k, v.data_ptr()) for k, (_, v) in g_tensor_cache.cache.items() if k[0] == device and k[1] is None]
     ptrs.sort(key = lambda item: str(item[0]))
     return tuple(ptrs)
 
@@ -73,12 +47,16 @@ def _copy_to_static(dst: torch.Tensor, src: torch.Tensor):
         dst.copy_(src, non_blocking = src.is_pinned())
 
 
+def _alloc_static(src, device: torch.device) -> torch.Tensor | None:
+    if not isinstance(src, torch.Tensor):
+        return None
+    dst = torch.empty(src.shape, dtype = src.dtype, device = device)
+    _copy_to_static(dst, src)
+    return dst
+
+
 def _collect_swa_and_check_modules(model, start_idx: int, end_idx: int, device: torch.device):
-    """
-    Inspect fwd_modules[start_idx:end_idx] to verify all modules live on `device` and contain no
-    uncapturable module types (QSA indexer, PLE, GDN, ShortConv, Mamba2). Returns list of
-    (SlidingAttention, instance) pairs or None if ineligible.
-    """
+    """Verify fwd_modules[start_idx:end_idx] live on `device` with no uncapturable modules."""
     from ..modules.sliding_attn import SlidingAttention
     from ..modules.ple import PLELayer
     from ..modules.gated_delta_net import GatedDeltaNet
@@ -132,23 +110,7 @@ class _DraftGraphEntry:
 
 
 class DraftHipGraphCache:
-    """
-    HIP/CUDA Graph cache for the GPU body of DFlash / DFlash2 draft models (fwd_modules[1:end],
-    after eager DFlashInputLayer embedding lookup).
-
-    Safety invariants (Opus 5.6 audit):
-      - Opt-in via EXL3_ROCM_DRAFT_GRAPH=1 (default off).
-      - Declines capture whenever C++ EXL3_GRAPHS is enabled (never nests or shares pools).
-      - Uses a dedicated private torch.cuda.graph_pool_handle() and capture stream per device.
-      - Uses private static staging tensors (never overwrites shared process-wide buffers).
-      - Runs SlidingAttention._decode_state_prep eagerly before every capture and replay so
-        ring shifts and rs.wshift updates are never skipped.
-      - Passes GPU static_cache_seqlens into captured Attention so max_kv_len is None and
-        triton_paged covers the full block_table_cols width without dropping keys.
-      - Warms up 3 eager calls on the capture stream before capturing.
-      - Keys on (bsz, seqlen, block_table_cols, cache_id, g_tensor_cache_gen, device_idx,
-        lora_epoch, ...) and validates dynamic scratch & SWA state pointers before every replay.
-    """
+    """Private-pool HIP/CUDA Graph cache for DFlash/DFlash2 GPU body (fwd_modules[1:end])."""
 
     def __init__(self, warmup_steps: int = 3, max_entries: int = 32, force_enable: bool = False):
         self.warmup_steps = max(1, int(warmup_steps))
@@ -159,6 +121,7 @@ class DraftHipGraphCache:
         self._entries: OrderedDict[tuple, _DraftGraphEntry] = OrderedDict()
         self._warmups: dict[tuple, int] = {}
         self._failed: set[tuple] = set()
+        self._module_checks: dict[tuple, tuple[object, tuple[int, int], list | None]] = {}
         self._last_gen: int = g_tensor_cache.gen
         self._last_lora_epoch: int = runtime_lora_epoch()
         self.stats = {
@@ -174,6 +137,25 @@ class DraftHipGraphCache:
         self._entries.clear()
         self._warmups.clear()
         self._failed.clear()
+        self._module_checks.clear()
+
+    def _get_swa_layers(self, model, start_idx: int, end_idx: int, device: torch.device):
+        mkey = (id(model), start_idx, end_idx, device.index)
+        sig = (id(model.fwd_modules), len(model.fwd_modules))
+        cached = self._module_checks.get(mkey)
+        if cached is not None:
+            ref, prev_sig, swa_layers = cached
+            if (ref is None or ref() is model) and prev_sig == sig:
+                return swa_layers
+        swa_layers = _collect_swa_and_check_modules(model, start_idx, end_idx, device)
+        if len(self._module_checks) >= self.max_entries:
+            self._module_checks.clear()
+        try:
+            ref = weakref.ref(model, lambda _r, k = mkey: self._module_checks.pop(k, None))
+        except TypeError:
+            ref = None
+        self._module_checks[mkey] = (ref, sig, swa_layers)
+        return swa_layers
 
     def _get_pool(self, device: torch.device):
         idx = device.index
@@ -268,7 +250,7 @@ class DraftHipGraphCache:
         ):
             self.stats["declines"] += 1
             return None
-        swa_layers = _collect_swa_and_check_modules(model, start_idx, end_idx, x.device)
+        swa_layers = self._get_swa_layers(model, start_idx, end_idx, x.device)
         if swa_layers is None:
             self.stats["declines"] += 1
             return None
@@ -284,11 +266,7 @@ class DraftHipGraphCache:
         seqlen: int,
         static_swa: dict[int, tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> tuple[dict[int, tuple[torch.Tensor, torch.Tensor]], tuple[tuple[int, int], ...]]:
-        """
-        Run SlidingAttention._decode_state_prep eagerly for every sliding-window layer.
-        Performs any required ring shifts on k_states/v_states, updates rs.wshift, and copies
-        (bt, swa_seqlens) into private per-entry static GPU buffers.
-        """
+        """Run SlidingAttention._decode_state_prep eagerly and copy into private static GPU buffers."""
         if not swa_layers:
             return {}, ()
         prep_params = {}
@@ -360,11 +338,7 @@ class DraftHipGraphCache:
         start_idx: int,
         end_idx: int,
     ) -> torch.Tensor | None:
-        """
-        Run fwd_modules[start_idx:end_idx] via cached HIP/CUDA Graph (warming up eagerly for the
-        first `warmup_steps` calls per key). Returns None when the call is declined so the caller
-        can execute the normal eager path.
-        """
+        """Run fwd_modules[start_idx:end_idx] via cached HIP/CUDA Graph, or return None on decline."""
         self._sync_epochs()
         swa_layers = self._can_use(model, x, params, start_idx, end_idx)
         if swa_layers is None:
@@ -436,24 +410,10 @@ class DraftHipGraphCache:
         x_in = x if x.is_contiguous() else x.contiguous()
         static_x = torch.empty_like(x_in)
         static_x.copy_(x_in)
-
-        static_block_table = None
-        if isinstance(block_table, torch.Tensor):
-            static_block_table = torch.empty(block_table.shape, dtype = block_table.dtype, device = device)
-            _copy_to_static(static_block_table, block_table)
-
-        static_cache_seqlens = None
-        if isinstance(cache_seqlens, torch.Tensor):
-            static_cache_seqlens = torch.empty(cache_seqlens.shape, dtype = cache_seqlens.dtype, device = device)
-            _copy_to_static(static_cache_seqlens, cache_seqlens)
-
+        static_block_table = _alloc_static(block_table, device)
+        static_cache_seqlens = _alloc_static(cache_seqlens, device)
         pos_aliases = positions is cache_seqlens and static_cache_seqlens is not None
-        static_positions = None
-        if pos_aliases:
-            static_positions = static_cache_seqlens
-        elif isinstance(positions, torch.Tensor):
-            static_positions = torch.empty(positions.shape, dtype = positions.dtype, device = device)
-            _copy_to_static(static_positions, positions)
+        static_positions = static_cache_seqlens if pos_aliases else _alloc_static(positions, device)
 
         static_swa, swa_state_ptrs = self._run_eager_swa_prep(swa_layers, rsg, seqlen, None)
         graph_params = self._build_graph_params(

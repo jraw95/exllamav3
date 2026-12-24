@@ -1449,6 +1449,22 @@ class GatedDeltaNet(Module):
                                  self.f_proj, self.g_proj)
         )
 
+    def _ensure_fitq2_ba_weights(self):
+        if self._fitq2_ba_wt is None:
+            self._fitq2_ba_wt = torch.cat([
+                self.b_proj.inner.get_weight_tensor(),
+                self.a_proj.inner.get_weight_tensor(),
+            ], dim = -1).T.contiguous()
+            bb = self.b_proj.inner.get_bias_tensor()
+            ab = self.a_proj.inner.get_bias_tensor()
+            if bb is not None or ab is not None:
+                nv = self.num_v_heads
+                if bb is None:
+                    bb = torch.zeros(nv, dtype = torch.half, device = self.device)
+                if ab is None:
+                    ab = torch.zeros(nv, dtype = torch.half, device = self.device)
+                self._fitq2_ba_bias = torch.cat([bb, ab]).contiguous()
+
     @override
     def forward(
         self,
@@ -1802,20 +1818,7 @@ class GatedDeltaNet(Module):
                 self.norm.weight is not None and self.norm.weight.dtype in (torch.float, torch.bfloat16) and
                 norm_out_dtype in (torch.half, torch.float)
             ):
-                if self._fitq2_ba_wt is None:
-                    self._fitq2_ba_wt = torch.cat([
-                        self.b_proj.inner.get_weight_tensor(),
-                        self.a_proj.inner.get_weight_tensor(),
-                    ], dim = -1).T.contiguous()
-                    bb = self.b_proj.inner.get_bias_tensor()
-                    ab = self.a_proj.inner.get_bias_tensor()
-                    if bb is not None or ab is not None:
-                        nv = self.num_v_heads
-                        if bb is None:
-                            bb = torch.zeros(nv, dtype = torch.half, device = self.device)
-                        if ab is None:
-                            ab = torch.zeros(nv, dtype = torch.half, device = self.device)
-                        self._fitq2_ba_bias = torch.cat([bb, ab]).contiguous()
+                self._ensure_fitq2_ba_weights()
 
                 xh = x if x.dtype == torch.half else x.half()
                 if not xh.is_contiguous():
@@ -1883,20 +1886,7 @@ class GatedDeltaNet(Module):
                 return self.o_proj.forward(out_norm, params)
 
             if bsz * seqlen <= 32 and can_ba_fast:
-                if self._fitq2_ba_wt is None:
-                    self._fitq2_ba_wt = torch.cat([
-                        self.b_proj.inner.get_weight_tensor(),
-                        self.a_proj.inner.get_weight_tensor(),
-                    ], dim = -1).T.contiguous()
-                    bb = self.b_proj.inner.get_bias_tensor()
-                    ab = self.a_proj.inner.get_bias_tensor()
-                    if bb is not None or ab is not None:
-                        nv = self.num_v_heads
-                        if bb is None:
-                            bb = torch.zeros(nv, dtype = torch.half, device = self.device)
-                        if ab is None:
-                            ab = torch.zeros(nv, dtype = torch.half, device = self.device)
-                        self._fitq2_ba_bias = torch.cat([bb, ab]).contiguous()
+                self._ensure_fitq2_ba_weights()
                 nv = self.num_v_heads
                 ba = g_tensor_cache.get(self.device, (bsz, seqlen, 2 * nv), torch.float, "s_ba")
                 xh = x if x.dtype == torch.half else x.half()

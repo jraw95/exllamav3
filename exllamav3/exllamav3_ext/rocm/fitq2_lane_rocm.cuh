@@ -19,15 +19,6 @@ inline int fitq2_pad_grid(int real_groups, int waves_per_group)
     return real_groups;
 }
 
-// R9700 register residency ceiling for groups of eight waves.
-template <class Kernel> inline int max_groups(Kernel kernel)
-{
-    hipFuncAttributes a{};
-    C10_CUDA_CHECK(hipFuncGetAttributes(&a, (const void*)kernel));
-    const int regs = std::max(24, (a.numRegs + 23) / 24 * 24);
-    return 32 * (4 * std::min(16, 1536 / regs) / 8);
-}
-
 #if defined(__GFX12__)
 typedef int v2i __attribute__((ext_vector_type(2)));
 typedef int v8i __attribute__((ext_vector_type(8)));
@@ -45,7 +36,7 @@ FI u32 phase_k1(int i)
 
 // Lane (n = lane & 15, h = lane >> 4) decodes row n, inputs 8h .. 8h + 7 of a tile: exactly the 8 bytes that
 // v_wmma_i32_16x16x16_iu8 wants from that lane. All plan entries are per-lane constants held in VGPRs.
-template <int I, bool DPP> struct Lane
+template <int I> struct Lane
 {
     static constexpr Fitq2CodeDesc c = FITQ2_CODE_TABLE[I];
     static constexpr int WC = c.coarse_words(), W = c.words(), J = c.V == 4 ? 2 : 1, F = c.fine_bits;
@@ -127,7 +118,7 @@ template <int I, bool DPP> struct Lane
     };
     FI void load(const uint8_t* tile, Raw& r) const
     {
-        if constexpr (!(DPP && ONEW))
+        if constexpr (!ONEW)
             r.a = *(const u32*)(tile + oa);
         r.b = *(const u32*)(tile + ob);
         if constexpr (J == 2 && !ONEW)
@@ -145,7 +136,7 @@ template <int I, bool DPP> struct Lane
     {
         v2i out;
         u32 prev;
-        if constexpr (DPP && ONEW)
+        if constexpr (ONEW)
             prev = __builtin_amdgcn_mov_dpp((int)r.b, 0x121, 15, 15, true); // row_ror:1 = the ring
         else
             prev = r.a;
@@ -262,7 +253,7 @@ struct Plain8Lane
 };
 template <int I> struct LaneFor
 {
-    typedef Lane<I, true> T;
+    typedef Lane<I> T;
 };
 template <> struct LaneFor<15>
 {

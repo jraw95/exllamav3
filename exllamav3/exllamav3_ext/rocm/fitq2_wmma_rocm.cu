@@ -69,14 +69,18 @@ struct Planes
     float *sx, *cb16, *cb8;
 };
 
-__global__ void quant_blocks(Input x, Planes out)
-{
 #if defined(__GFX12__)
-    const u32 id = blockIdx.x * 8 + threadIdx.x / 32, nb = x.k / 128, lane = threadIdx.x & 31;
-    if (id >= x.rows * nb)
-        return;
-    float v[4];
-    int mx = x.read(id / nb, id % nb * 128 + lane * 4, v);
+__device__ __forceinline__ int abs_max4(const float (&v)[4])
+{
+    int mx = 0;
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+        mx = max(mx, __float_as_int(v[i]) & 0x7fffffff);
+    return mx;
+}
+
+__device__ __forceinline__ void quant_store_block(const float (&v)[4], int mx, u32 id, u32 lane, const Planes& out)
+{
     const float peak = __int_as_float(lred(mx, true));
     const float s = peak > 0 ? peak / 32512.f : 1.f;
     int sa = 0, s8 = 0;
@@ -104,6 +108,18 @@ __global__ void quant_blocks(Input x, Planes out)
         out.cb16[id] = s * sa;
         out.cb8[id] = s * 256.f * s8;
     }
+}
+#endif
+
+__global__ void quant_blocks(Input x, Planes out)
+{
+#if defined(__GFX12__)
+    const u32 id = blockIdx.x * 8 + threadIdx.x / 32, nb = x.k / 128, lane = threadIdx.x & 31;
+    if (id >= x.rows * nb)
+        return;
+    float v[4];
+    int mx = x.read(id / nb, id % nb * 128 + lane * 4, v);
+    quant_store_block(v, mx, id, lane, out);
 #endif
 }
 
@@ -615,6 +631,75 @@ Planes planes(const Context& ctx, int m, int k, Tensor hi, Tensor lo, Tensor q8,
     return {hi.data_ptr<int8_t>(), lo.data_ptr<uint8_t>(), q8.data_ptr<int8_t>(),
             sx.data_ptr<float>(),  cb16.data_ptr<float>(), cb8.data_ptr<float>()};
 }
+
+struct GemvSchedule
+{
+    u32 groups;
+    u32 slots;
+};
+
+GemvSchedule schedule_gemv_groups(Grp* grps, const double* cost, size_t size, double total, int k, u32 nb,
+                                  u32 max_sk = 0)
+{
+    // 256 groups fill all wave slots. Long K benefits from an extra
+    // 128 groups. Small expert lists spend more time merging
+    // than reading weights beyond 128 groups (8192 units of 256 bytes).
+    const int target = k >= 16384 ? 384 : (total <= 2048 ? 128 : 256);
+    u32 grp_sum = 0, slots = 0;
+    for (size_t j = 0; j < size; j++)
+    {
+        auto& g = grps[j];
+        double want = target * cost[j] / total;
+        u32 ng = std::max(1L, std::lround(want));
+        // Snap to whole blocks when the imbalance stays below 30%.
+        if (ng >= g.blocks)
+        {
+            u32 snapped = std::lround(double(ng) / g.blocks) * g.blocks;
+            if (std::abs(snapped / want - 1) < 0.3)
+                ng = snapped;
+        }
+        else if (want * 2 >= g.blocks)
+        {
+            for (u32 d = 0; d <= ng * 3 / 10; d++)
+            {
+                if (g.blocks % (ng + d) == 0)
+                {
+                    ng += d;
+                    break;
+                }
+                if (g.blocks % (ng - d) == 0)
+                {
+                    ng -= d;
+                    break;
+                }
+            }
+        }
+        u32 sk_cap = (max_sk && g.blocks >= 16) ? std::min(nb, max_sk) : nb;
+        g.groups = std::min(ng, g.blocks * sk_cap);
+        g.first = grp_sum;
+        grp_sum += g.groups;
+        g.base = slots;
+        slots += g.blocks + g.groups;
+    }
+    return {grp_sum, slots};
+}
+
+void launch_gemv_bucket(const Batch& batch, int m, cudaStream_t stream)
+{
+    auto launch = [&](auto bucket)
+    {
+        fitq2_gemv_kernel<decltype(bucket)::value>
+            <<<fitq2_pad_grid(batch.groups, 8), 256, 0, stream>>>(batch, Codes{});
+    };
+    if (m <= 16)
+        launch(std::integral_constant<int, 1>{});
+    else if (m <= 32)
+        launch(std::integral_constant<int, 2>{});
+    else if (m <= 48)
+        launch(std::integral_constant<int, 3>{});
+    else
+        launch(std::integral_constant<int, 4>{});
+}
 } // namespace
 
 void fitq2_decode_u8_slice(Tensor src, Tensor out, int code_id, int n_offset)
@@ -734,45 +819,9 @@ void fitq2_gemv_wmma(const Tensors& src, const Tensors& scales, const Tensors& s
         cost[j] = double(g.blocks) * batch.nb * (w.index == 15 ? 64 : std::max(w.code.words(), 14));
         total += cost[j];
     }
-    // 256 groups fill all wave slots. Long K benefits from an extra
-    // 128 groups. Small expert lists spend more time merging
-    // than reading weights beyond 128 groups (8192 units of 256 bytes).
-    const int target = k >= 16384 ? 384 : (total <= 2048 ? 128 : 256);
-    u32 slots = 0;
-    for (size_t j = 0; j < size; j++)
-    {
-        auto& g = batch.matrices[j];
-        double want = target * cost[j] / total;
-        u32 ng = std::max(1L, std::lround(want));
-        // Snap to whole blocks when the imbalance stays below 30%.
-        if (ng >= g.blocks)
-        {
-            u32 snapped = std::lround(double(ng) / g.blocks) * g.blocks;
-            if (std::abs(snapped / want - 1) < 0.3)
-                ng = snapped;
-        }
-        else if (want * 2 >= g.blocks)
-        {
-            for (u32 d = 0; d <= ng * 3 / 10; d++)
-            {
-                if (g.blocks % (ng + d) == 0)
-                {
-                    ng += d;
-                    break;
-                }
-                if (g.blocks % (ng - d) == 0)
-                {
-                    ng -= d;
-                    break;
-                }
-            }
-        }
-        g.groups = std::min(ng, g.blocks * batch.nb);
-        g.first = batch.groups;
-        batch.groups += g.groups;
-        g.base = slots;
-        slots += g.blocks + g.groups;
-    }
+    const auto sched = schedule_gemv_groups(batch.matrices, cost, size, total, k, batch.nb);
+    batch.groups = sched.groups;
+    const u32 slots = sched.slots;
     int64_t elements = (int64_t)slots * m * 128;
     if (!parts)
         parts = at::empty({elements}, sx.options());
@@ -783,19 +832,7 @@ void fitq2_gemv_wmma(const Tensors& src, const Tensors& scales, const Tensors& s
     ctx.check(*counts, at::kInt, counts->sizes());
     batch.parts = parts->data_ptr<float>();
     batch.counts = counts->data_ptr<int>();
-    auto launch = [&](auto bucket)
-    {
-        fitq2_gemv_kernel<decltype(bucket)::value>
-            <<<fitq2_pad_grid(batch.groups, 8), 256, 0, ctx.stream>>>(batch, Codes{});
-    };
-    if (m <= 16)
-        launch(std::integral_constant<int, 1>{});
-    else if (m <= 32)
-        launch(std::integral_constant<int, 2>{});
-    else if (m <= 48)
-        launch(std::integral_constant<int, 3>{});
-    else
-        launch(std::integral_constant<int, 4>{});
+    launch_gemv_bucket(batch, m, ctx.stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -864,7 +901,7 @@ __device__ __forceinline__ float eval_gated_act(float g, float u, int act_type, 
     else // relu2
     {
         float r = g > 0.f ? g : 0.f;
-        a = gated ? (r * r) : (r * r);
+        a = r * r;
     }
     if (limit > 0.f)
     {
@@ -902,37 +939,7 @@ __global__ void fitq2_moe_quant_dual_kernel(Input in, const u32* __restrict__ sh
         for (int i = 0; i < 4; i++)
             v[i] = in.half ? __half2float(((const __half*)in.x)[base + i]) : ((const float*)in.x)[base + i];
         rotate<true>(v, is_sh ? sh_signs : in.signs, col);
-        int mx = 0;
-#pragma unroll
-        for (int i = 0; i < 4; i++)
-            mx = max(mx, __float_as_int(v[i]) & 0x7fffffff);
-        const float peak = __int_as_float(lred(mx, true));
-        const float s = peak > 0 ? peak / 32512.f : 1.f;
-        int sa = 0, s8 = 0;
-        u32 ph = 0, pl = 0, p8 = 0;
-#pragma unroll
-        for (int i = 0; i < 4; i++)
-        {
-            int q = max(-32512, min(32512, (int)rintf(v[i] / s)));
-            const int e = (q + 128) >> 8;
-            sa += q;
-            s8 += e;
-            ph |= u32(q >> 8 & 255) << (8 * i);
-            pl |= u32(q & 255) << (8 * i);
-            p8 |= u32(e & 255) << (8 * i);
-        }
-        const size_t pos = (size_t)id * 32 + lane;
-        ((u32*)out.hi)[pos] = ph;
-        ((u32*)out.lo)[pos] = pl;
-        ((u32*)out.q8)[pos] = p8;
-        sa = lred(sa, false);
-        s8 = lred(s8, false);
-        if (!lane)
-        {
-            out.sx[id] = s;
-            out.cb16[id] = s * sa;
-            out.cb8[id] = s * 256.f * s8;
-        }
+        quant_store_block(v, abs_max4(v), id, lane, out);
     }
     else if (id < 2 * total_r + in.rows)
     {
@@ -1135,63 +1142,43 @@ __global__ void fitq2_act_rot_quant_kernel(const __half* __restrict__ g_buf, con
     const bool use_sh = has_sh && (sh_by_tail ? (row >= sh_threshold) : (row % slots_per_tok == top_k));
     const u32* sgn = use_sh ? sh_signs : signs;
     rotate<true>(v, sgn, col);
-    int mx = 0;
-#pragma unroll
-    for (int i = 0; i < 4; i++)
-        mx = max(mx, __float_as_int(v[i]) & 0x7fffffff);
-    const float peak = __int_as_float(lred(mx, true));
-    const float s = peak > 0 ? peak / 32512.f : 1.f;
-    int sa = 0, s8 = 0;
-    u32 ph = 0, pl = 0, p8 = 0;
-#pragma unroll
-    for (int i = 0; i < 4; i++)
-    {
-        int q = max(-32512, min(32512, (int)rintf(v[i] / s)));
-        const int e = (q + 128) >> 8;
-        sa += q;
-        s8 += e;
-        ph |= u32(q >> 8 & 255) << (8 * i);
-        pl |= u32(q & 255) << (8 * i);
-        p8 |= u32(e & 255) << (8 * i);
-    }
-    const size_t pos = (size_t)id * 32 + lane;
-    ((u32*)out.hi)[pos] = ph;
-    ((u32*)out.lo)[pos] = pl;
-    ((u32*)out.q8)[pos] = p8;
-    sa = lred(sa, false);
-    s8 = lred(s8, false);
-    if (!lane)
-    {
-        out.sx[id] = s;
-        out.cb16[id] = s * sa;
-        out.cb8[id] = s * 256.f * s8;
-    }
+    quant_store_block(v, abs_max4(v), id, lane, out);
 #endif
 }
 
-// Deterministic zero-atomic reduction over top_k routed slots for decode [B, top_k, H] -> [B, H].
-__global__ void fitq2_moe_reduce_decode_kernel(const float* __restrict__ out_slots, float* __restrict__ out, u32 bsz,
-                                               u32 top_k, u32 h_out)
+// Deterministic zero-atomic reduction over routed (+ optional shared) slots into [num_tokens, h_out].
+template <typename IdxT, bool Indirect, bool CheckValid>
+__global__ void fitq2_moe_reduce_kernel(const float* __restrict__ out_slots,
+                                        const IdxT* __restrict__ inv_order, float* __restrict__ out,
+                                        u32 num_tokens, u32 slots_per_tok, u32 valid_slots, u32 h_out)
 {
 #if defined(__GFX12__)
     const u32 id = blockIdx.x * 8 + (threadIdx.x >> 5);
     const u32 nb = h_out / 128;
     const u32 lane = threadIdx.x & 31;
-    if (id >= bsz * nb)
+    if (id >= num_tokens * nb)
         return;
-    const u32 b = id / nb;
+    const u32 t = id / nb;
     const u32 col4 = (id % nb) * 32 + lane;
     const u32 stride4 = h_out / 4;
     float4 acc = {};
-    for (u32 k = 0; k < top_k; k++)
+    for (u32 k = 0; k < slots_per_tok; k++)
     {
-        float4 e = ((const float4*)out_slots)[(size_t)(b * top_k + k) * stride4 + col4];
-        acc.x += e.x;
-        acc.y += e.y;
-        acc.z += e.z;
-        acc.w += e.w;
+        u32 slot;
+        if constexpr (Indirect)
+            slot = (u32)inv_order[(size_t)t * slots_per_tok + k];
+        else
+            slot = t * slots_per_tok + k;
+        if (!CheckValid || slot < valid_slots)
+        {
+            float4 e = ((const float4*)out_slots)[(size_t)slot * stride4 + col4];
+            acc.x += e.x;
+            acc.y += e.y;
+            acc.z += e.z;
+            acc.w += e.w;
+        }
     }
-    ((float4*)out)[(size_t)b * stride4 + col4] = acc;
+    ((float4*)out)[(size_t)t * stride4 + col4] = acc;
 #endif
 }
 
@@ -1215,9 +1202,9 @@ __global__ void fitq2_moe_plan_tiles_kernel(const int64_t* __restrict__ offsets,
 }
 
 // Grouped 64-row-tile MoE WMMA kernel for prefill/batched inference.
-// IndirectIn=true: gate+up (optional dual projection), gathers pre-quantized input rows via token_sorted.
-// IndirectIn=false: down projection on contiguous rows [r0..r0+rc), weights output by weight_sorted.
-template <bool DualProj, bool IndirectIn, bool OutHalf, bool AllowSplit>
+// IndirectIn=true: gate+up (optional dual projection), gathers pre-quantized input rows via token_sorted (fp16 out).
+// IndirectIn=false: down projection on contiguous rows [r0..r0+rc), weights output by weight_sorted (fp32 out).
+template <bool DualProj, bool IndirectIn, bool AllowSplit>
 __global__ __launch_bounds__(256) void fitq2_moe_grouped_wmma_kernel(
     const TileTask* __restrict__ tasks, const u32* __restrict__ num_tiles_ptr,
     const Fitq2ExpertDesc* __restrict__ primary_descs, const Fitq2ExpertDesc* __restrict__ second_descs,
@@ -1329,39 +1316,8 @@ __global__ __launch_bounds__(256) void fitq2_moe_grouped_wmma_kernel(
             for (int j = 0; j < 4; j++)
                 v[j] *= rw;
         }
-        store_output(dst, OutHalf, (size_t)(r0 + m) * n_blocks * 128 + col, v);
+        store_output(dst, IndirectIn, (size_t)(r0 + m) * n_blocks * 128 + col, v);
     }
-#endif
-}
-
-// Deterministic zero-atomic gather-reduce for prefill: out[t, c] = sum_k out_slots[inv_order[t*top_k + k], c].
-__global__ void fitq2_moe_scatter_reduce_kernel(const float* __restrict__ out_slots,
-                                                const int64_t* __restrict__ inv_order, float* __restrict__ out,
-                                                u32 num_tokens, u32 top_k, u32 valid_slots, u32 h_out)
-{
-#if defined(__GFX12__)
-    const u32 id = blockIdx.x * 8 + (threadIdx.x >> 5);
-    const u32 nb = h_out / 128;
-    const u32 lane = threadIdx.x & 31;
-    if (id >= num_tokens * nb)
-        return;
-    const u32 t = id / nb;
-    const u32 col4 = (id % nb) * 32 + lane;
-    const u32 stride4 = h_out / 4;
-    float4 acc = {};
-    for (u32 k = 0; k < top_k; k++)
-    {
-        u32 slot = (u32)inv_order[(size_t)t * top_k + k];
-        if (slot < valid_slots)
-        {
-            float4 e = ((const float4*)out_slots)[(size_t)slot * stride4 + col4];
-            acc.x += e.x;
-            acc.y += e.y;
-            acc.z += e.z;
-            acc.w += e.w;
-        }
-    }
-    ((float4*)out)[(size_t)t * stride4 + col4] = acc;
 #endif
 }
 
@@ -1493,11 +1449,16 @@ __global__ void fitq2_moe_group_small_kernel(const int64_t* __restrict__ sel_exp
 }
 
 #if defined(__GFX12__)
-template <int CodeI, bool UseSplit, bool IndirectIn>
+template <int CodeI, bool UseSplit>
 __device__ __forceinline__ void verify_wmma_loop(const Fitq2ExpertDesc& d, const Planes& x, u32 n_blocks, u32 nb,
                                                  u32 block, u32 row, u32 h, float (&f)[8])
 {
-    const TileReader<CodeI> reader(d.src, n_blocks * 8, nb * 8);
+    const auto reader = [&]() {
+        if constexpr (CodeI >= 0)
+            return TileReader<CodeI>(d.src, n_blocks * 8, nb * 8);
+        else
+            return 0;
+    }();
     const u32 wave = threadIdx.x >> 5;
     const int8_t* plane = UseSplit ? x.hi : x.q8;
     const float* correction = UseSplit ? x.cb16 : x.cb8;
@@ -1505,9 +1466,16 @@ __device__ __forceinline__ void verify_wmma_loop(const Fitq2ExpertDesc& d, const
     for (u32 b = 0; b < nb; b++)
     {
         v2i weights[8];
+        if constexpr (CodeI >= 0)
+        {
 #pragma unroll
-        for (int i = 0; i < 8; i++)
-            weights[i] = reader.read(block * 8 + wave, b * 8 + i);
+            for (int i = 0; i < 8; i++)
+                weights[i] = reader.read(block * 8 + wave, b * 8 + i);
+        }
+        else
+        {
+            decode_expert_any(d, n_blocks, nb, block, b, weights, Codes{});
+        }
         size_t off = ((size_t)row * nb + b) * 128 + h * 8;
         v8i acc = {};
 #pragma unroll
@@ -1539,7 +1507,7 @@ __device__ __forceinline__ void verify_wmma_loop(const Fitq2ExpertDesc& d, const
 
 // Single-tile (<=16 rows) expert-grouped WMMA kernel for DFlash2 verify & batched decode (2..16 tokens).
 // Decodes each active expert once into Wave32 registers and multiplies all matching tokens in one WMMA pass.
-template <bool DualProj, bool IndirectIn, bool OutHalf, bool AllowSplit>
+template <bool DualProj, bool IndirectIn>
 __global__ __launch_bounds__(256) void fitq2_moe_verify_wmma_kernel(
     const VerifyTask* __restrict__ tasks, const u32* __restrict__ num_tasks_ptr,
     const Fitq2ExpertDesc* __restrict__ primary_descs, const Fitq2ExpertDesc* __restrict__ second_descs,
@@ -1575,77 +1543,33 @@ __global__ __launch_bounds__(256) void fitq2_moe_verify_wmma_kernel(
 
     const u32 lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     const u32 r = lane & 15, h = lane >> 4;
-    const bool use_split = AllowSplit && (d.split != 0);
     const u32 local_m = mn(r, rc - 1);
     const u32 row = IndirectIn ? sm_tok[local_m] : (r0 + local_m);
 
     float f[8] = {};
-    if (!use_split)
+    if (!d.split)
     {
-        if (d.code == 6)
-            verify_wmma_loop<6, false, IndirectIn>(d, x, n_blocks, nb, block, row, h, f);
-        else if (d.code == 8)
-            verify_wmma_loop<8, false, IndirectIn>(d, x, n_blocks, nb, block, row, h, f);
-        else if (d.code == 7)
-            verify_wmma_loop<7, false, IndirectIn>(d, x, n_blocks, nb, block, row, h, f);
+        if (d.code == 9)
+            verify_wmma_loop<9, false>(d, x, n_blocks, nb, block, row, h, f);
         else if (d.code == 11)
-            verify_wmma_loop<11, false, IndirectIn>(d, x, n_blocks, nb, block, row, h, f);
+            verify_wmma_loop<11, false>(d, x, n_blocks, nb, block, row, h, f);
+        else if (d.code == 6)
+            verify_wmma_loop<6, false>(d, x, n_blocks, nb, block, row, h, f);
+        else if (d.code == 8)
+            verify_wmma_loop<8, false>(d, x, n_blocks, nb, block, row, h, f);
+        else if (d.code == 7)
+            verify_wmma_loop<7, false>(d, x, n_blocks, nb, block, row, h, f);
         else
-        {
-            for (u32 b = 0; b < nb; b++)
-            {
-                v2i weights[8];
-                decode_expert_any(d, n_blocks, nb, block, b, weights, Codes{});
-                size_t off = ((size_t)row * nb + b) * 128 + h * 8;
-                v8i acc = {};
-#pragma unroll
-                for (int i = 0; i < 8; i++)
-                {
-                    v2i a = *(const v2i*)(x.q8 + off + i * 16);
-                    acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, weights[i], true, a, acc, false);
-                }
-                u32 idx = row * nb + b;
-                float s = x.sx[idx] * 256.f;
-                float c = x.cb8[idx] * d.centre;
-#pragma unroll
-                for (int j = 0; j < 8; j++)
-                    f[j] += float(acc[j]) * s - c;
-            }
-        }
+            verify_wmma_loop<-1, false>(d, x, n_blocks, nb, block, row, h, f);
     }
-    else if constexpr (AllowSplit)
+    else
     {
-        if (d.code == 11)
-            verify_wmma_loop<11, true, IndirectIn>(d, x, n_blocks, nb, block, row, h, f);
+        if (d.code == 14)
+            verify_wmma_loop<14, true>(d, x, n_blocks, nb, block, row, h, f);
+        else if (d.code == 11)
+            verify_wmma_loop<11, true>(d, x, n_blocks, nb, block, row, h, f);
         else
-        {
-            for (u32 b = 0; b < nb; b++)
-            {
-                v2i weights[8];
-                decode_expert_any(d, n_blocks, nb, block, b, weights, Codes{});
-                size_t off = ((size_t)row * nb + b) * 128 + h * 8;
-                v8i acc = {}, low = {};
-#pragma unroll
-                for (int i = 0; i < 8; i++)
-                {
-                    v2i a = *(const v2i*)(x.hi + off + i * 16);
-                    acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, weights[i], true, a, acc, false);
-                }
-#pragma unroll
-                for (int i = 0; i < 8; i++)
-                {
-                    v2i z = *(const v2i*)(x.lo + off + i * 16);
-                    low = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, weights[i], false, z, low, false);
-                }
-                acc = acc * 256 + low;
-                u32 idx = row * nb + b;
-                float s = x.sx[idx];
-                float c = x.cb16[idx] * d.centre;
-#pragma unroll
-                for (int j = 0; j < 8; j++)
-                    f[j] += float(acc[j]) * s - c;
-            }
-        }
+            verify_wmma_loop<-1, true>(d, x, n_blocks, nb, block, row, h, f);
     }
 
     __shared__ float part[16][128];
@@ -1673,36 +1597,8 @@ __global__ __launch_bounds__(256) void fitq2_moe_verify_wmma_kernel(
             for (int j = 0; j < 4; j++)
                 v[j] *= rw;
         }
-        store_output(dst, OutHalf, (size_t)(r0 + m) * n_blocks * 128 + col, v);
+        store_output(dst, IndirectIn, (size_t)(r0 + m) * n_blocks * 128 + col, v);
     }
-#endif
-}
-
-// Deterministic zero-atomic gather-reduce for grouped verify (u32 inv_order).
-__global__ void fitq2_moe_verify_reduce_kernel(const float* __restrict__ out_slots,
-                                               const u32* __restrict__ inv_order, float* __restrict__ out, u32 bsz,
-                                               u32 slots_per_tok, u32 h_out)
-{
-#if defined(__GFX12__)
-    const u32 id = blockIdx.x * 8 + (threadIdx.x >> 5);
-    const u32 nb = h_out / 128;
-    const u32 lane = threadIdx.x & 31;
-    if (id >= bsz * nb)
-        return;
-    const u32 t = id / nb;
-    const u32 col4 = (id % nb) * 32 + lane;
-    const u32 stride4 = h_out / 4;
-    float4 acc = {};
-    for (u32 k = 0; k < slots_per_tok; k++)
-    {
-        u32 slot = inv_order[(size_t)t * slots_per_tok + k];
-        float4 e = ((const float4*)out_slots)[(size_t)slot * stride4 + col4];
-        acc.x += e.x;
-        acc.y += e.y;
-        acc.z += e.z;
-        acc.w += e.w;
-    }
-    ((float4*)out)[(size_t)t * stride4 + col4] = acc;
 #endif
 }
 
@@ -1714,13 +1610,12 @@ struct MoeScratch
     Tensor out_slots;
     Tensor parts, counts;
     Tensor tasks, num_tiles;
-    Tensor sel_zeros, sh_scale;
+    Tensor sh_scale;
     Tensor v_tasks, v_tok, v_w, v_inv;
     Tensor gemv_parts, gemv_counts;
     int64_t gu_mk = 0, gu_mb = 0, act_mi = 0, d_mb = 0, out_mh = 0, parts_elems = 0, counts_slots = 0, task_cap = 0;
-    int64_t gemv_parts_elems = 0, gemv_counts_slots = 0, sel_zeros_cap = 0, sh_scale_cap = 0;
+    int64_t gemv_parts_elems = 0, gemv_counts_slots = 0, sh_scale_cap = 0;
     int64_t v_task_cap = 0, v_slot_cap = 0;
-    uint64_t epoch = 0;
 
     Planes ensure_gu(const at::TensorOptions& opt, int64_t rows, int64_t k)
     {
@@ -1731,7 +1626,6 @@ struct MoeScratch
             lo_gu = at::empty({mk}, opt.dtype(at::kByte));
             q8_gu = at::empty({mk}, opt.dtype(at::kChar));
             gu_mk = mk;
-            ++epoch;
         }
         if (gu_mb < mb)
         {
@@ -1739,13 +1633,12 @@ struct MoeScratch
             cb16_gu = at::empty({mb}, opt.dtype(at::kFloat));
             cb8_gu = at::empty({mb}, opt.dtype(at::kFloat));
             gu_mb = mb;
-            ++epoch;
         }
         return {hi_gu.data_ptr<int8_t>(), lo_gu.data_ptr<uint8_t>(), q8_gu.data_ptr<int8_t>(),
                 sx_gu.data_ptr<float>(),  cb16_gu.data_ptr<float>(), cb8_gu.data_ptr<float>()};
     }
 
-    Planes ensure_down(const at::TensorOptions& opt, int64_t slots, int64_t interm, bool gated)
+    Planes ensure_down(const at::TensorOptions& opt, int64_t slots, int64_t interm)
     {
         int64_t mi = slots * interm, mb = slots * (interm / 128);
         if (act_mi < mi)
@@ -1756,7 +1649,6 @@ struct MoeScratch
             lo_d = at::empty({mi}, opt.dtype(at::kByte));
             q8_d = at::empty({mi}, opt.dtype(at::kChar));
             act_mi = mi;
-            ++epoch;
         }
         if (d_mb < mb)
         {
@@ -1764,9 +1656,7 @@ struct MoeScratch
             cb16_d = at::empty({mb}, opt.dtype(at::kFloat));
             cb8_d = at::empty({mb}, opt.dtype(at::kFloat));
             d_mb = mb;
-            ++epoch;
         }
-        (void)gated;
         return {hi_d.data_ptr<int8_t>(), lo_d.data_ptr<uint8_t>(), q8_d.data_ptr<int8_t>(),
                 sx_d.data_ptr<float>(),  cb16_d.data_ptr<float>(), cb8_d.data_ptr<float>()};
     }
@@ -1778,7 +1668,6 @@ struct MoeScratch
         {
             out_slots = at::empty({mh}, opt.dtype(at::kFloat));
             out_mh = mh;
-            ++epoch;
         }
     }
 
@@ -1789,13 +1678,11 @@ struct MoeScratch
         {
             parts = at::empty({elems}, opt.dtype(at::kFloat));
             parts_elems = elems;
-            ++epoch;
         }
         if (counts_slots < out_blocks)
         {
             counts = at::zeros({out_blocks}, opt.dtype(at::kInt));
             counts_slots = out_blocks;
-            ++epoch;
         }
     }
 
@@ -1805,24 +1692,9 @@ struct MoeScratch
         {
             tasks = at::empty({max_tiles * (int64_t)sizeof(TileTask)}, opt.dtype(at::kByte));
             task_cap = max_tiles;
-            ++epoch;
         }
         if (!num_tiles.defined())
-        {
             num_tiles = at::empty({1}, opt.dtype(at::kInt));
-            ++epoch;
-        }
-    }
-
-    int64_t* ensure_sel_zeros(const at::TensorOptions& opt, int64_t n)
-    {
-        if (sel_zeros_cap < n)
-        {
-            sel_zeros = at::zeros({n}, opt.dtype(at::kLong));
-            sel_zeros_cap = n;
-            ++epoch;
-        }
-        return sel_zeros.data_ptr<int64_t>();
     }
 
     float* ensure_sh_scale(const at::TensorOptions& opt, int64_t n)
@@ -1831,7 +1703,6 @@ struct MoeScratch
         {
             sh_scale = at::empty({n}, opt.dtype(at::kFloat));
             sh_scale_cap = n;
-            ++epoch;
         }
         return sh_scale.data_ptr<float>();
     }
@@ -1842,20 +1713,15 @@ struct MoeScratch
         {
             v_tasks = at::empty({max_tasks * (int64_t)sizeof(VerifyTask)}, opt.dtype(at::kByte));
             v_task_cap = max_tasks;
-            ++epoch;
         }
         if (!num_tiles.defined())
-        {
             num_tiles = at::empty({1}, opt.dtype(at::kInt));
-            ++epoch;
-        }
         if (v_slot_cap < max_slots)
         {
             v_tok = at::empty({max_slots}, opt.dtype(at::kInt));
             v_w = at::empty({max_slots}, opt.dtype(at::kFloat));
             v_inv = at::empty({max_slots}, opt.dtype(at::kInt));
             v_slot_cap = max_slots;
-            ++epoch;
         }
     }
 
@@ -1866,66 +1732,14 @@ struct MoeScratch
         {
             gemv_parts = at::empty({elems}, opt.dtype(at::kFloat));
             gemv_parts_elems = elems;
-            ++epoch;
         }
         if (gemv_counts_slots < slots)
         {
             gemv_counts = at::zeros({slots}, opt.dtype(at::kInt));
             gemv_counts_slots = slots;
-            ++epoch;
         }
     }
 };
-
-// Fused sigmoid(x[b] . w) * src[b, c] + dst[b, c] -> dst[b, c] (one workgroup per row b when H<=4096, or block-grid).
-__global__ void fitq2_add_sigmoid_gate_kernel(const float* __restrict__ src, const void* __restrict__ x, bool x_half,
-                                              const __half* __restrict__ gate_w, float* __restrict__ dst, u32 bsz,
-                                              u32 k_in, u32 h_out)
-{
-#if defined(__GFX12__)
-    const u32 b = blockIdx.x;
-    if (b >= bsz)
-        return;
-    float scale = 1.f;
-    if (gate_w)
-    {
-        float sum = 0.f;
-        for (u32 i = threadIdx.x; i < k_in; i += blockDim.x)
-        {
-            float xv = x_half ? __half2float(((const __half*)x)[(size_t)b * k_in + i])
-                              : ((const float*)x)[(size_t)b * k_in + i];
-            sum += xv * __half2float(gate_w[i]);
-        }
-        // Wave + block reduction
-        for (int st = 1; st < 32; st *= 2)
-            sum += xrow(sum, st);
-        __shared__ float sm[8];
-        if ((threadIdx.x & 31) == 0)
-            sm[threadIdx.x >> 5] = sum;
-        __syncthreads();
-        if (threadIdx.x == 0)
-        {
-            float tot = 0.f;
-            for (int w = 0; w < 8; w++)
-                tot += sm[w];
-            sm[0] = 1.f / (1.f + expf(-tot));
-        }
-        __syncthreads();
-        scale = sm[0];
-    }
-    const u32 stride4 = h_out / 4;
-    for (u32 c4 = threadIdx.x; c4 < stride4; c4 += blockDim.x)
-    {
-        float4 s = ((const float4*)src)[(size_t)b * stride4 + c4];
-        float4 d = ((const float4*)dst)[(size_t)b * stride4 + c4];
-        d.x += s.x * scale;
-        d.y += s.y * scale;
-        d.z += s.z * scale;
-        d.w += s.w * scale;
-        ((float4*)dst)[(size_t)b * stride4 + c4] = d;
-    }
-#endif
-}
 
 MoeScratch& moe_scratch(int dev_idx)
 {
@@ -1934,61 +1748,6 @@ MoeScratch& moe_scratch(int dev_idx)
     return pool[dev_idx];
 }
 } // namespace
-
-uint64_t fitq2_moe_scratch_epoch(int device_index)
-{
-    int dev = device_index;
-    if (dev < 0)
-        C10_CUDA_CHECK(cudaGetDevice(&dev));
-    return moe_scratch(dev).epoch;
-}
-
-uint64_t fitq2_moe_scratch_reserve(int max_m, int num_experts, int top_k, int max_inter,
-                                   int max_k, int max_h, int max_gemv_slots, int device_index)
-{
-    if (max_m <= 0)
-    {
-        const char* env = std::getenv("EXL3_FITQ2_MOE_SCRATCH_MAX_M");
-        max_m = (env && env[0]) ? std::atoi(env) : 2048;
-    }
-    TORCH_CHECK(max_m >= 1 && max_m <= 8192, "fitq2_moe_scratch_reserve: max_m must be in [1, 8192]");
-    TORCH_CHECK(num_experts >= 1 && num_experts <= 4096, "fitq2_moe_scratch_reserve: invalid num_experts");
-    TORCH_CHECK(top_k >= 1 && top_k <= 32, "fitq2_moe_scratch_reserve: top_k must be in [1, 32]");
-    TORCH_CHECK(max_inter >= 128 && max_inter % 128 == 0,
-                "fitq2_moe_scratch_reserve: max_inter must be >= 128 and 128-aligned");
-
-    const int64_t eff_k = max_k > 0 ? (((int64_t)max_k + 127) / 128 * 128) : std::max<int64_t>(max_inter, 4096);
-    const int64_t eff_h = max_h > 0 ? (((int64_t)max_h + 127) / 128 * 128) : std::max<int64_t>(max_inter, 4096);
-
-    int dev = device_index;
-    if (dev < 0)
-        C10_CUDA_CHECK(cudaGetDevice(&dev));
-    TORCH_CHECK(dev >= 0 && dev < 16, "Unsupported GPU device index");
-    const c10::cuda::CUDAGuard guard((c10::DeviceIndex)dev);
-    auto opt = at::TensorOptions().device(at::Device(at::kCUDA, (c10::DeviceIndex)dev));
-    auto& sc = moe_scratch(dev);
-
-    const int64_t decode_m = std::min<int64_t>(max_m, 16);
-    const int64_t gu_rows = std::max<int64_t>(max_m, 2 * decode_m);
-    const int64_t slots_decode = decode_m * (top_k + 1);
-    const int64_t slots_prefill = (int64_t)max_m * top_k;
-    const int64_t max_slots = std::max(slots_decode, slots_prefill);
-
-    sc.ensure_gu(opt, gu_rows, eff_k);
-    sc.ensure_down(opt, max_slots, max_inter, true);
-    sc.ensure_out(opt, max_slots, eff_h);
-    sc.ensure_merge(opt, 512, 2);
-    const int64_t max_tiles = slots_prefill / 64 + std::min<int64_t>(slots_prefill, num_experts);
-    sc.ensure_tasks(opt, std::max<int64_t>(1, max_tiles));
-    sc.ensure_sel_zeros(opt, std::max<int64_t>(1, decode_m));
-    sc.ensure_sh_scale(opt, std::max<int64_t>(1, decode_m));
-    const int64_t v_tasks = std::min<int64_t>(decode_m * top_k, num_experts) + 1;
-    sc.ensure_verify(opt, std::max<int64_t>(1, v_tasks), std::max<int64_t>(1, slots_decode));
-    const int64_t gemv_m = std::min<int64_t>(max_m, 64);
-    const int64_t gemv_slots = max_gemv_slots > 0 ? max_gemv_slots : std::max<int64_t>(1024, (eff_h / 128) * 4 + 512);
-    sc.ensure_gemv(opt, gemv_slots, gemv_m);
-    return sc.epoch;
-}
 
 Tensor fitq2_build_expert_table(const Tensors& src, const Tensors& scales, const Tensors& signs,
                                 const std::vector<int>& codes, const std::vector<float>& units,
@@ -2088,7 +1847,7 @@ void fitq2_moe_decode(Tensor x, Tensor selected_experts, Tensor routing_weights,
     auto& sc = moe_scratch(ctx.device.index());
     auto opt = x.options();
     Planes x_gu = sc.ensure_gu(opt, has_sh ? (2 * bsz) : bsz, k_in);
-    Planes x_d = sc.ensure_down(opt, slots, interm, gated);
+    Planes x_d = sc.ensure_down(opt, slots, interm);
     sc.ensure_out(opt, slots, h_out);
     float* sh_scale_ptr = has_sh ? sc.ensure_sh_scale(opt, bsz) : nullptr;
 
@@ -2127,14 +1886,14 @@ void fitq2_moe_decode(Tensor x, Tensor selected_experts, Tensor routing_weights,
         const u32 gu_grid = (u32)((gated ? 2 : 1) * max_tasks) * n_blocks_i;
         if (gated)
         {
-            fitq2_moe_verify_wmma_kernel<true, true, true, true><<<fitq2_pad_grid(gu_grid, 8), 256, 0, ctx.stream>>>(
+            fitq2_moe_verify_wmma_kernel<true, true><<<fitq2_pad_grid(gu_grid, 8), 256, 0, ctx.stream>>>(
                 (const VerifyTask*)sc.v_tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), gate_ptr, up_ptr,
                 sh_gate_ptr, sh_up_ptr, (const u32*)sc.v_tok.data_ptr(), nullptr, x_gu, sc.g_buf.data_ptr(),
                 sc.u_buf.data_ptr(), n_blocks_i, nb_in);
         }
         else
         {
-            fitq2_moe_verify_wmma_kernel<false, true, true, true><<<fitq2_pad_grid(gu_grid, 8), 256, 0, ctx.stream>>>(
+            fitq2_moe_verify_wmma_kernel<false, true><<<fitq2_pad_grid(gu_grid, 8), 256, 0, ctx.stream>>>(
                 (const VerifyTask*)sc.v_tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), up_ptr, nullptr,
                 sh_up_ptr, nullptr, (const u32*)sc.v_tok.data_ptr(), nullptr, x_gu, sc.u_buf.data_ptr(), nullptr,
                 n_blocks_i, nb_in);
@@ -2146,15 +1905,15 @@ void fitq2_moe_decode(Tensor x, Tensor selected_experts, Tensor routing_weights,
             slots_per_tok, top_k, x_d, slots, interm, act_type, act_limit, gated, true, (u32)(bsz * top_k));
 
         const u32 dn_grid = (u32)max_tasks * n_blocks_h;
-        fitq2_moe_verify_wmma_kernel<false, false, false, true><<<fitq2_pad_grid(dn_grid, 8), 256, 0, ctx.stream>>>(
+        fitq2_moe_verify_wmma_kernel<false, false><<<fitq2_pad_grid(dn_grid, 8), 256, 0, ctx.stream>>>(
             (const VerifyTask*)sc.v_tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), down_ptr, nullptr,
             sh_down_ptr, nullptr, nullptr, sc.v_w.data_ptr<float>(), x_d, sc.out_slots.data_ptr(), nullptr,
             n_blocks_h, nb_d);
 
         const u32 red_waves = (u32)bsz * n_blocks_h;
-        fitq2_moe_verify_reduce_kernel<<<fitq2_pad_grid((red_waves + 7) / 8, 8), 256, 0, ctx.stream>>>(
+        fitq2_moe_reduce_kernel<u32, true, false><<<fitq2_pad_grid((red_waves + 7) / 8, 8), 256, 0, ctx.stream>>>(
             sc.out_slots.data_ptr<float>(), (const u32*)sc.v_inv.data_ptr(), out.data_ptr<float>(), (u32)bsz,
-            (u32)slots_per_tok, h_out);
+            (u32)slots_per_tok, 0u, h_out);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return;
     }
@@ -2204,8 +1963,8 @@ void fitq2_moe_decode(Tensor x, Tensor selected_experts, Tensor routing_weights,
 
     // 5. Deterministic zero-atomic sum across all slots (routed + optional shared).
     const u32 red_waves = (u32)bsz * n_blocks_h;
-    fitq2_moe_reduce_decode_kernel<<<fitq2_pad_grid((red_waves + 7) / 8, 8), 256, 0, ctx.stream>>>(
-        sc.out_slots.data_ptr<float>(), out.data_ptr<float>(), bsz, slots_per_tok, h_out);
+    fitq2_moe_reduce_kernel<u32, false, false><<<fitq2_pad_grid((red_waves + 7) / 8, 8), 256, 0, ctx.stream>>>(
+        sc.out_slots.data_ptr<float>(), nullptr, out.data_ptr<float>(), (u32)bsz, (u32)slots_per_tok, 0u, h_out);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -2243,7 +2002,7 @@ void fitq2_moe_prefill(Tensor x, Tensor token_sorted, Tensor weight_sorted, Tens
     auto& sc = moe_scratch(ctx.device.index());
     auto opt = x.options();
     Planes x_gu = sc.ensure_gu(opt, m, k_in);
-    Planes x_d = sc.ensure_down(opt, total_a, interm, gated);
+    Planes x_d = sc.ensure_down(opt, total_a, interm);
     sc.ensure_out(opt, total_a, h_out);
     const int64_t max_tiles = total_a / 64 + std::min<int64_t>(total_a, num_experts);
     sc.ensure_tasks(opt, max_tiles);
@@ -2254,6 +2013,25 @@ void fitq2_moe_prefill(Tensor x, Tensor token_sorted, Tensor weight_sorted, Tens
         (u32)num_experts);
     quant_blocks<<<fitq2_pad_grid((x.numel() + 1023) / 1024, 8), 256, 0, ctx.stream>>>(in, x_gu);
 
+    auto launch_grouped = [&](auto dual_tag, auto indirect_tag, bool allow_split, u32 grid,
+                              const Fitq2ExpertDesc* p0, const Fitq2ExpertDesc* p1,
+                              const int64_t* tok, const void* w_ptr, bool w_half, Planes px,
+                              void* oa, void* ob, u32 n_blk, u32 nb_k)
+    {
+        auto run = [&](auto split_tag)
+        {
+            fitq2_moe_grouped_wmma_kernel<decltype(dual_tag)::value, decltype(indirect_tag)::value,
+                                          decltype(split_tag)::value>
+                <<<fitq2_pad_grid(grid, 8), 256, 0, ctx.stream>>>(
+                    (const TileTask*)sc.tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), p0, p1, tok, w_ptr,
+                    w_half, px, oa, ob, n_blk, nb_k);
+        };
+        if (allow_split)
+            run(std::true_type{});
+        else
+            run(std::false_type{});
+    };
+
     // 2. Grouped gate + up WMMA across all active experts in one launch.
     const u32 n_blocks_i = interm / 128;
     const u32 nb_in = k_in / 128;
@@ -2262,31 +2040,13 @@ void fitq2_moe_prefill(Tensor x, Tensor token_sorted, Tensor weight_sorted, Tens
     const auto* down_ptr = (const Fitq2ExpertDesc*)down_table.data_ptr();
     const u32 gu_grid = (u32)((gated ? 2 : 1) * max_tiles * n_blocks_i);
     if (gated)
-    {
-        if (allow_split_gu)
-            fitq2_moe_grouped_wmma_kernel<true, true, true, true><<<fitq2_pad_grid(gu_grid, 8), 256, 0, ctx.stream>>>(
-                (const TileTask*)sc.tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), gate_ptr, up_ptr,
-                token_sorted.data_ptr<int64_t>(), nullptr, false, x_gu, sc.g_buf.data_ptr(), sc.u_buf.data_ptr(),
-                n_blocks_i, nb_in);
-        else
-            fitq2_moe_grouped_wmma_kernel<true, true, true, false><<<fitq2_pad_grid(gu_grid, 8), 256, 0, ctx.stream>>>(
-                (const TileTask*)sc.tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), gate_ptr, up_ptr,
-                token_sorted.data_ptr<int64_t>(), nullptr, false, x_gu, sc.g_buf.data_ptr(), sc.u_buf.data_ptr(),
-                n_blocks_i, nb_in);
-    }
+        launch_grouped(std::true_type{}, std::true_type{}, allow_split_gu, gu_grid, gate_ptr, up_ptr,
+                       token_sorted.data_ptr<int64_t>(), nullptr, false, x_gu, sc.g_buf.data_ptr(),
+                       sc.u_buf.data_ptr(), n_blocks_i, nb_in);
     else
-    {
-        if (allow_split_gu)
-            fitq2_moe_grouped_wmma_kernel<false, true, true, true><<<fitq2_pad_grid(gu_grid, 8), 256, 0, ctx.stream>>>(
-                (const TileTask*)sc.tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), up_ptr, nullptr,
-                token_sorted.data_ptr<int64_t>(), nullptr, false, x_gu, sc.u_buf.data_ptr(), nullptr, n_blocks_i,
-                nb_in);
-        else
-            fitq2_moe_grouped_wmma_kernel<false, true, true, false><<<fitq2_pad_grid(gu_grid, 8), 256, 0, ctx.stream>>>(
-                (const TileTask*)sc.tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), up_ptr, nullptr,
-                token_sorted.data_ptr<int64_t>(), nullptr, false, x_gu, sc.u_buf.data_ptr(), nullptr, n_blocks_i,
-                nb_in);
-    }
+        launch_grouped(std::false_type{}, std::true_type{}, allow_split_gu, gu_grid, up_ptr, nullptr,
+                       token_sorted.data_ptr<int64_t>(), nullptr, false, x_gu, sc.u_buf.data_ptr(), nullptr,
+                       n_blocks_i, nb_in);
 
     // 3. Fused gated activation + Hadamard rotation + quantization for all routed assignments.
     const u32 act_waves = (u32)(total_a * n_blocks_i);
@@ -2298,114 +2058,15 @@ void fitq2_moe_prefill(Tensor x, Tensor token_sorted, Tensor weight_sorted, Tens
     const u32 n_blocks_h = h_out / 128;
     const u32 nb_d = interm / 128;
     const u32 dn_grid = (u32)(max_tiles * n_blocks_h);
-    if (allow_split_dn)
-        fitq2_moe_grouped_wmma_kernel<false, false, false, true><<<fitq2_pad_grid(dn_grid, 8), 256, 0, ctx.stream>>>(
-            (const TileTask*)sc.tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), down_ptr, nullptr, nullptr,
-            weight_sorted.data_ptr(), weight_sorted.scalar_type() == at::kHalf, x_d, sc.out_slots.data_ptr(), nullptr,
-            n_blocks_h, nb_d);
-    else
-        fitq2_moe_grouped_wmma_kernel<false, false, false, false><<<fitq2_pad_grid(dn_grid, 8), 256, 0, ctx.stream>>>(
-            (const TileTask*)sc.tasks.data_ptr(), (const u32*)sc.num_tiles.data_ptr(), down_ptr, nullptr, nullptr,
-            weight_sorted.data_ptr(), weight_sorted.scalar_type() == at::kHalf, x_d, sc.out_slots.data_ptr(), nullptr,
-            n_blocks_h, nb_d);
+    launch_grouped(std::false_type{}, std::false_type{}, allow_split_dn, dn_grid, down_ptr, nullptr, nullptr,
+                   weight_sorted.data_ptr(), weight_sorted.scalar_type() == at::kHalf, x_d, sc.out_slots.data_ptr(),
+                   nullptr, n_blocks_h, nb_d);
 
     // 5. Deterministic zero-atomic gather-reduce back into token order.
     const u32 red_waves = (u32)(m * n_blocks_h);
-    fitq2_moe_scatter_reduce_kernel<<<fitq2_pad_grid((red_waves + 7) / 8, 8), 256, 0, ctx.stream>>>(
+    fitq2_moe_reduce_kernel<int64_t, true, true><<<fitq2_pad_grid((red_waves + 7) / 8, 8), 256, 0, ctx.stream>>>(
         sc.out_slots.data_ptr<float>(), inv_order.data_ptr<int64_t>(), out.data_ptr<float>(), (u32)m, (u32)top_k,
         (u32)total_a, h_out);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-}
-
-void fitq2_shared_mlp_decode(Tensor x, OptionalTensor gate_table, Tensor up_table, Tensor down_table,
-                             Tensor sign_in_gu, Tensor sign_in_down, OptionalTensor shared_gate_w, Tensor out_accum,
-                             int k_in, int interm, int h_out, int act_type, float act_limit)
-{
-    Context ctx(x);
-    TORCH_CHECK(x.dim() == 2 && x.size(0) >= 1 && x.size(0) <= 16 && x.size(1) == k_in,
-                "Expected x [1..16, K_in]");
-    TORCH_CHECK(k_in % 128 == 0 && interm % 128 == 0 && h_out % 128 == 0, "Expected 128-aligned MLP dims");
-    TORCH_CHECK(act_type >= 0 && act_type <= 2, "Unsupported FitQ2 MLP activation");
-    const int bsz = x.size(0);
-    const int64_t tbl_bytes = (int64_t)sizeof(Fitq2ExpertDesc);
-    const bool gated = gate_table.has_value() && gate_table->numel() > 0;
-    if (gated)
-        ctx.check(*gate_table, at::kByte, {tbl_bytes}, 8);
-    ctx.check(up_table, at::kByte, {tbl_bytes}, 8);
-    ctx.check(down_table, at::kByte, {tbl_bytes}, 8);
-    ctx.check(out_accum, at::kFloat, {bsz, h_out}, 16);
-    const __half* gate_w_ptr = nullptr;
-    if (shared_gate_w.has_value() && shared_gate_w->numel() > 0)
-    {
-        TORCH_CHECK(shared_gate_w->device() == ctx.device && shared_gate_w->is_contiguous() &&
-                        shared_gate_w->scalar_type() == at::kHalf && shared_gate_w->numel() == k_in,
-                    "Expected contiguous half shared_gate_w of K_in elements");
-        gate_w_ptr = (const __half*)shared_gate_w->data_ptr();
-    }
-
-    auto in = ctx.input(x, sign_in_gu);
-    const u32* sgn_down = ctx.signs(sign_in_down, interm);
-    auto& sc = moe_scratch(ctx.device.index());
-    auto opt = x.options();
-    Planes x_gu = sc.ensure_gu(opt, bsz, k_in);
-    Planes x_d = sc.ensure_down(opt, bsz, interm, gated);
-    sc.ensure_out(opt, bsz, h_out);
-    int64_t* sel_ptr = sc.ensure_sel_zeros(opt, bsz);
-
-    // 1. Rotate + quantize x once.
-    quant_blocks<<<fitq2_pad_grid((x.numel() + 1023) / 1024, 8), 256, 0, ctx.stream>>>(in, x_gu);
-
-    // 2. Gate + up WMMA (high split_k for full R9700 occupancy on small shared MLP).
-    const u32 n_blocks_i = interm / 128;
-    const u32 nb_in = k_in / 128;
-    const u32 gu_out_blocks = (gated ? 2u : 1u) * (u32)bsz * n_blocks_i;
-    u32 sk_gu = 1;
-    while (sk_gu * gu_out_blocks < 256 && sk_gu * 2 <= nb_in && nb_in % (sk_gu * 2) == 0)
-        sk_gu *= 2;
-    if (sk_gu > 1)
-        sc.ensure_merge(opt, gu_out_blocks, sk_gu);
-    const auto* gate_ptr = gated ? (const Fitq2ExpertDesc*)gate_table->data_ptr() : nullptr;
-    const auto* up_ptr = (const Fitq2ExpertDesc*)up_table.data_ptr();
-    const auto* down_ptr = (const Fitq2ExpertDesc*)down_table.data_ptr();
-    if (gated)
-    {
-        fitq2_moe_decode_wmma_kernel<true, true><<<fitq2_pad_grid(gu_out_blocks * sk_gu, 8), 256, 0, ctx.stream>>>(
-            gate_ptr, up_ptr, nullptr, nullptr, sel_ptr, nullptr, false, nullptr, x_gu, sc.g_buf.data_ptr(),
-            sc.u_buf.data_ptr(), sk_gu > 1 ? sc.parts.data_ptr<float>() : nullptr,
-            sk_gu > 1 ? sc.counts.data_ptr<int>() : nullptr, bsz, bsz, 1, 1, n_blocks_i, nb_in, sk_gu);
-    }
-    else
-    {
-        fitq2_moe_decode_wmma_kernel<false, true><<<fitq2_pad_grid(gu_out_blocks * sk_gu, 8), 256, 0, ctx.stream>>>(
-            up_ptr, nullptr, nullptr, nullptr, sel_ptr, nullptr, false, nullptr, x_gu, sc.u_buf.data_ptr(), nullptr,
-            sk_gu > 1 ? sc.parts.data_ptr<float>() : nullptr, sk_gu > 1 ? sc.counts.data_ptr<int>() : nullptr, bsz,
-            bsz, 1, 1, n_blocks_i, nb_in, sk_gu);
-    }
-
-    // 3. Fused activation + input Hadamard + quantization.
-    const u32 act_waves = (u32)bsz * n_blocks_i;
-    fitq2_act_rot_quant_kernel<<<fitq2_pad_grid((act_waves + 7) / 8, 8), 256, 0, ctx.stream>>>(
-        (const __half*)sc.g_buf.data_ptr(), (const __half*)sc.u_buf.data_ptr(), sgn_down, nullptr, false, 1, 1, x_d,
-        bsz, interm, act_type, act_limit, gated);
-
-    // 4. Down WMMA into sc.out_slots (unweighted).
-    const u32 n_blocks_h = h_out / 128;
-    const u32 nb_d = interm / 128;
-    const u32 dn_out_blocks = (u32)bsz * n_blocks_h;
-    u32 sk_dn = 1;
-    while (sk_dn * dn_out_blocks < 128 && sk_dn * 2 <= nb_d && nb_d % (sk_dn * 2) == 0)
-        sk_dn *= 2;
-    if (sk_dn > 1)
-        sc.ensure_merge(opt, dn_out_blocks, sk_dn);
-    fitq2_moe_decode_wmma_kernel<false, false><<<fitq2_pad_grid(dn_out_blocks * sk_dn, 8), 256, 0, ctx.stream>>>(
-        down_ptr, nullptr, nullptr, nullptr, sel_ptr, nullptr, false, nullptr, x_d, sc.out_slots.data_ptr(), nullptr,
-        sk_dn > 1 ? sc.parts.data_ptr<float>() : nullptr, sk_dn > 1 ? sc.counts.data_ptr<int>() : nullptr, bsz, bsz, 1,
-        1, n_blocks_h, nb_d, sk_dn);
-
-    // 5. Sigmoid-gated residual accumulate directly into out_accum.
-    fitq2_add_sigmoid_gate_kernel<<<bsz, 256, 0, ctx.stream>>>(
-        sc.out_slots.data_ptr<float>(), x.data_ptr(), x.scalar_type() == at::kHalf, gate_w_ptr,
-        out_accum.data_ptr<float>(), bsz, k_in, h_out);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -2459,38 +2120,9 @@ Fitq2GemvPlan::Fitq2GemvPlan(const Tensors& src, const Tensors& scales, const Te
         keep_refs.push_back(scales[j]);
         keep_refs.push_back(signs[j]);
     }
-    const char* sk_env = std::getenv("EXL3_FITQ2_MAX_SK");
-    const u32 max_sk_cfg = (sk_env && sk_env[0]) ? (u32)std::max(1, std::atoi(sk_env)) : 4u;
-    const int target = k >= 16384 ? 384 : (total <= 2048 ? 128 : 256);
-    u32 sl = 0, grp_sum = 0;
-    for (size_t j = 0; j < size; j++)
-    {
-        auto& g = grps[j];
-        double want = target * cost[j] / total;
-        u32 ng = std::max(1L, std::lround(want));
-        if (ng >= g.blocks)
-        {
-            u32 snapped = std::lround(double(ng) / g.blocks) * g.blocks;
-            if (std::abs(snapped / want - 1) < 0.3)
-                ng = snapped;
-        }
-        else if (want * 2 >= g.blocks)
-        {
-            for (u32 d = 0; d <= ng * 3 / 10; d++)
-            {
-                if (g.blocks % (ng + d) == 0) { ng += d; break; }
-                if (g.blocks % (ng - d) == 0) { ng -= d; break; }
-            }
-        }
-        u32 sk_cap = (g.blocks >= 16) ? std::min<u32>((u32)nb, max_sk_cfg) : (u32)nb;
-        g.groups = std::min(ng, g.blocks * sk_cap);
-        g.first = grp_sum;
-        grp_sum += g.groups;
-        g.base = sl;
-        sl += g.blocks + g.groups;
-    }
-    groups = (int)grp_sum;
-    slots = (int)sl;
+    const auto sched = schedule_gemv_groups(grps, cost, size, total, k, (u32)nb, 4u);
+    groups = (int)sched.groups;
+    slots = (int)sched.slots;
 }
 
 void Fitq2GemvPlan::run_into(Tensor x, const Tensors& y_list)
@@ -2503,10 +2135,36 @@ void Fitq2GemvPlan::run_into(Tensor x, const Tensors& y_list)
     const c10::cuda::CUDAGuard guard(x.device());
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     const int m = (int)x.size(0);
-    auto& sc = moe_scratch(device_index);
     auto opt = x.options();
-    Planes planes_x = sc.ensure_gu(opt, m, k);
-    sc.ensure_gemv(opt, slots, m);
+    hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
+    const bool capturing = (hipStreamIsCapturing(stream, &cap_st) == hipSuccess && cap_st != hipStreamCaptureStatusNone);
+    Planes planes_x;
+    float* parts_ptr;
+    int* counts_ptr;
+    Tensor cap_hi, cap_lo, cap_q8, cap_sx, cap_cb16, cap_cb8, cap_parts, cap_counts;
+    if (capturing)
+    {
+        cap_hi = at::empty({m, k}, opt.dtype(at::kChar));
+        cap_lo = at::empty({m, k}, opt.dtype(at::kByte));
+        cap_q8 = at::empty({m, k}, opt.dtype(at::kChar));
+        cap_sx = at::empty({m, nb}, opt.dtype(at::kFloat));
+        cap_cb16 = at::empty({m, nb}, opt.dtype(at::kFloat));
+        cap_cb8 = at::empty({m, nb}, opt.dtype(at::kFloat));
+        planes_x = {cap_hi.data_ptr<int8_t>(), cap_lo.data_ptr<uint8_t>(), cap_q8.data_ptr<int8_t>(),
+                    cap_sx.data_ptr<float>(), cap_cb16.data_ptr<float>(), cap_cb8.data_ptr<float>()};
+        cap_parts = at::empty({(int64_t)slots * m * 128}, opt.dtype(at::kFloat));
+        cap_counts = at::zeros({slots}, opt.dtype(at::kInt));
+        parts_ptr = cap_parts.data_ptr<float>();
+        counts_ptr = cap_counts.data_ptr<int>();
+    }
+    else
+    {
+        auto& sc = moe_scratch(device_index);
+        planes_x = sc.ensure_gu(opt, m, k);
+        sc.ensure_gemv(opt, slots, m);
+        parts_ptr = sc.gemv_parts.data_ptr<float>();
+        counts_ptr = sc.gemv_counts.data_ptr<int>();
+    }
 
     Input in{x.data_ptr(), (const u32*)sign_in_ptr, (u32)m, (u32)k, x.scalar_type() == at::kHalf};
     quant_blocks<<<fitq2_pad_grid((x.numel() + 1023) / 1024, 8), 256, 0, stream>>>(in, planes_x);
@@ -2525,22 +2183,10 @@ void Fitq2GemvPlan::run_into(Tensor x, const Tensors& y_list)
     batch.rows = m;
     batch.nb = nb;
     batch.groups = groups;
-    batch.parts = sc.gemv_parts.data_ptr<float>();
-    batch.counts = sc.gemv_counts.data_ptr<int>();
+    batch.parts = parts_ptr;
+    batch.counts = counts_ptr;
 
-    auto launch = [&](auto bucket)
-    {
-        fitq2_gemv_kernel<decltype(bucket)::value>
-            <<<fitq2_pad_grid(batch.groups, 8), 256, 0, stream>>>(batch, Codes{});
-    };
-    if (m <= 16)
-        launch(std::integral_constant<int, 1>{});
-    else if (m <= 32)
-        launch(std::integral_constant<int, 2>{});
-    else if (m <= 48)
-        launch(std::integral_constant<int, 3>{});
-    else
-        launch(std::integral_constant<int, 4>{});
+    launch_gemv_bucket(batch, m, stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

@@ -719,6 +719,7 @@ class Model_LSMixin(ABC):
                 if self.fwd_modules[i][0].caps.get("logits_output"):
                     end = i
                     break
+        start = 0
         if end > 1 and getattr(self, "caps", {}).get("dflash_draft"):
             from .hip_graph import DraftHipGraphCache, is_draft_graph_enabled
             graph_cache = getattr(self, "_draft_hip_graph_cache", None)
@@ -731,15 +732,8 @@ class Model_LSMixin(ABC):
                 out = graph_cache.run(self, x, params, 1, end)
                 if out is not None:
                     return out
-                x = self.run_section(x, params, 1, end, False)
-                hc_flush(params)
-                params.pop("_gr_export_next", None)
-                params.pop("resid_defer", None)
-                pending = params.pop("resid_pending", None)
-                if pending is not None:
-                    x += pending
-                return x
-        x = self.run_section(x, params, 0, end, False)
+                start = 1
+        x = self.run_section(x, params, start, end, False)
         hc_flush(params)
         params.pop("_gr_export_next", None)
         params.pop("resid_defer", None)
