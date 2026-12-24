@@ -12,6 +12,7 @@ from ..constants import PAGE_SIZE
 from .attention_fn.triton_paged import paged_attn_triton_decode, paged_attn_triton_prefill
 from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, build_bc_swa, split_form, step_extras as _bc_step_extras, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen, decode_slot_ok as _bc_slot_ok
 from .multilinear import MultiLinear, SlicedMultiLinear
+from .quant.fitq2 import can_fuse_fitq2_linears, forward_fitq2_batch
 from ..ext import exllamav3_ext as ext
 from ..util.backend import QKV_SLICE
 from ..cache import Cache
@@ -881,6 +882,14 @@ class SlidingAttention(Module):
         x_in = (x, x)
 
         use_lora = params.get("use_lora", True)
+
+        if not (use_lora and self._lora_qkvg):
+            qkv_lins = (self.q_proj, self.k_proj, self.v_proj) + ((self.g_proj,) if self.g_proj else ())
+            if can_fuse_fitq2_linears(qkv_lins, params):
+                outs = forward_fitq2_batch([l.inner for l in qkv_lins], x)
+                q, k, v = outs[0], outs[1], outs[2]
+                g = outs[3] if self.g_proj else None
+                return self.finish_qkv(q, k, v, g, bsz, q_len, params, x_in)
 
         if (
             self.multi_qkv is not None and bsz * q_len <= 32 and not (use_lora and self._lora_qkvg)

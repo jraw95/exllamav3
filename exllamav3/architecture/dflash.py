@@ -9,6 +9,7 @@ from ..util.rope import RopeStyle
 from ..modules import RMSNorm, TransformerBlock, Attention, SlidingAttention, SWAState, GatedMLP
 from ..modules.arch_specific.dflash import DFlashInputLayer
 from ..modules.attn import prepare_for_attn
+from ..modules.quant.fitq2 import can_fuse_fitq2_linears, forward_fitq2_batch
 from ..cache.recurrent_util import prepare_for_recurrence
 from ..util.device_copy import to_device
 import weakref
@@ -213,8 +214,13 @@ def dflash_update_kv_from_target(
 
         # k/v project
         k_norm_ctx = getattr(layer, "k_norm_ctx", None)
-        k = (getattr(layer, "k_proj_ctx", None) or layer.k_proj).forward(target_hidden, params)
-        v = (getattr(layer, "v_proj_ctx", None) or layer.v_proj).forward(target_hidden, params)
+        k_lin = getattr(layer, "k_proj_ctx", None) or layer.k_proj
+        v_lin = getattr(layer, "v_proj_ctx", None) or layer.v_proj
+        if can_fuse_fitq2_linears((k_lin, v_lin), params):
+            k, v = forward_fitq2_batch([k_lin.inner, v_lin.inner], target_hidden)
+        else:
+            k = k_lin.forward(target_hidden, params)
+            v = v_lin.forward(target_hidden, params)
         k = k.view(bsz, target_seqlen, layer.num_kv_heads, layer.head_dim)
         v = v.view(bsz, target_seqlen, layer.num_kv_heads, layer.head_dim)
 
