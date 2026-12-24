@@ -768,13 +768,19 @@ class Attention(Module):
 
         if (
             self.multi_qg is None and self.multi_kv is None and
-            not self.use_k_as_v and self.g_proj is None and
-            not (use_lora and self._lora_qkvg) and
-            can_fuse_fitq2_linears((self.q_proj, self.k_proj, self.v_proj), params)
+            not self.use_k_as_v and
+            not (use_lora and self._lora_qkvg)
         ):
-            q, k, v = forward_fitq2_batch([self.q_proj.inner, self.k_proj.inner, self.v_proj.inner], x)
-            q, g = self._split_qg(q, bsz, q_len) if self.interleaved_gate else (q, None)
-            return self.finish_qkv(q, k, v, g, bsz, q_len, params, x_in)
+            qkv_lins = (self.q_proj, self.k_proj, self.v_proj) + (
+                (self.g_proj,) if (self.g_proj is not None and not self.interleaved_gate) else ()
+            )
+            if can_fuse_fitq2_linears(qkv_lins, params):
+                outs = forward_fitq2_batch([l.inner for l in qkv_lins], x)
+                q, k, v = outs[0], outs[1], outs[2]
+                g = outs[3] if len(outs) > 3 else None
+                if self.interleaved_gate:
+                    q, g = self._split_qg(q, bsz, q_len)
+                return self.finish_qkv(q, k, v, g, bsz, q_len, params, x_in)
 
         if self.multi_qg is None or bsz * q_len > 32:
             q = self.q_proj.forward(x, params)

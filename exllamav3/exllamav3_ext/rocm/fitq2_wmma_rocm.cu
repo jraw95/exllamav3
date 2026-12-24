@@ -1549,20 +1549,24 @@ __global__ __launch_bounds__(256) void fitq2_moe_verify_wmma_kernel(
     float f[8] = {};
     if (!d.split)
     {
-        if (d.code == 6)
+        if (d.code == 9)
+            verify_wmma_loop<9, false>(d, x, n_blocks, nb, block, row, h, f);
+        else if (d.code == 11)
+            verify_wmma_loop<11, false>(d, x, n_blocks, nb, block, row, h, f);
+        else if (d.code == 6)
             verify_wmma_loop<6, false>(d, x, n_blocks, nb, block, row, h, f);
         else if (d.code == 8)
             verify_wmma_loop<8, false>(d, x, n_blocks, nb, block, row, h, f);
         else if (d.code == 7)
             verify_wmma_loop<7, false>(d, x, n_blocks, nb, block, row, h, f);
-        else if (d.code == 11)
-            verify_wmma_loop<11, false>(d, x, n_blocks, nb, block, row, h, f);
         else
             verify_wmma_loop<-1, false>(d, x, n_blocks, nb, block, row, h, f);
     }
     else
     {
-        if (d.code == 11)
+        if (d.code == 14)
+            verify_wmma_loop<14, true>(d, x, n_blocks, nb, block, row, h, f);
+        else if (d.code == 11)
             verify_wmma_loop<11, true>(d, x, n_blocks, nb, block, row, h, f);
         else
             verify_wmma_loop<-1, true>(d, x, n_blocks, nb, block, row, h, f);
@@ -2131,10 +2135,36 @@ void Fitq2GemvPlan::run_into(Tensor x, const Tensors& y_list)
     const c10::cuda::CUDAGuard guard(x.device());
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     const int m = (int)x.size(0);
-    auto& sc = moe_scratch(device_index);
     auto opt = x.options();
-    Planes planes_x = sc.ensure_gu(opt, m, k);
-    sc.ensure_gemv(opt, slots, m);
+    hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
+    const bool capturing = (hipStreamIsCapturing(stream, &cap_st) == hipSuccess && cap_st != hipStreamCaptureStatusNone);
+    Planes planes_x;
+    float* parts_ptr;
+    int* counts_ptr;
+    Tensor cap_hi, cap_lo, cap_q8, cap_sx, cap_cb16, cap_cb8, cap_parts, cap_counts;
+    if (capturing)
+    {
+        cap_hi = at::empty({m, k}, opt.dtype(at::kChar));
+        cap_lo = at::empty({m, k}, opt.dtype(at::kByte));
+        cap_q8 = at::empty({m, k}, opt.dtype(at::kChar));
+        cap_sx = at::empty({m, nb}, opt.dtype(at::kFloat));
+        cap_cb16 = at::empty({m, nb}, opt.dtype(at::kFloat));
+        cap_cb8 = at::empty({m, nb}, opt.dtype(at::kFloat));
+        planes_x = {cap_hi.data_ptr<int8_t>(), cap_lo.data_ptr<uint8_t>(), cap_q8.data_ptr<int8_t>(),
+                    cap_sx.data_ptr<float>(), cap_cb16.data_ptr<float>(), cap_cb8.data_ptr<float>()};
+        cap_parts = at::empty({(int64_t)slots * m * 128}, opt.dtype(at::kFloat));
+        cap_counts = at::zeros({slots}, opt.dtype(at::kInt));
+        parts_ptr = cap_parts.data_ptr<float>();
+        counts_ptr = cap_counts.data_ptr<int>();
+    }
+    else
+    {
+        auto& sc = moe_scratch(device_index);
+        planes_x = sc.ensure_gu(opt, m, k);
+        sc.ensure_gemv(opt, slots, m);
+        parts_ptr = sc.gemv_parts.data_ptr<float>();
+        counts_ptr = sc.gemv_counts.data_ptr<int>();
+    }
 
     Input in{x.data_ptr(), (const u32*)sign_in_ptr, (u32)m, (u32)k, x.scalar_type() == at::kHalf};
     quant_blocks<<<fitq2_pad_grid((x.numel() + 1023) / 1024, 8), 256, 0, stream>>>(in, planes_x);
@@ -2153,8 +2183,8 @@ void Fitq2GemvPlan::run_into(Tensor x, const Tensors& y_list)
     batch.rows = m;
     batch.nb = nb;
     batch.groups = groups;
-    batch.parts = sc.gemv_parts.data_ptr<float>();
-    batch.counts = sc.gemv_counts.data_ptr<int>();
+    batch.parts = parts_ptr;
+    batch.counts = counts_ptr;
 
     launch_gemv_bucket(batch, m, stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();

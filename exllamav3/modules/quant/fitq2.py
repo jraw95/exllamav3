@@ -46,7 +46,8 @@ class LinearFITQ2(torch.nn.Module):
     quant_type = "fitq2"
 
     def __init__(self, streams_or_q, s_row, sign_in, out_signs, code, unit=None,
-                 rot_in=128, rot_out=128, bias=None, out_dtype=torch.half, key=None):
+                 rot_in=128, rot_out=128, bias=None, out_dtype=torch.half, key=None,
+                 allow_split=None):
         super().__init__()
         self.code = resolve_fitq2_code(code.code_id if isinstance(code, Fitq2CodeSpec) else code)
         device = streams_or_q.device
@@ -73,6 +74,7 @@ class LinearFITQ2(torch.nn.Module):
         self.in_features, self.out_features = k, n
         self.rot_in, self.rot_out = rot_in, rot_out
         self.out_dtype = out_dtype
+        self.allow_split = allow_split
         self.key = key
         self.bc = None
         streams_or_q = streams_or_q.contiguous()
@@ -183,7 +185,8 @@ def _get_gemv_plan(linears, dtypes, threshold):
     if plans is None:
         plans = first._gemv_plans = {}
     key = (
-        tuple((id(a), a.streams_or_q.data_ptr(), a.s_row.data_ptr(), a.out_signs.data_ptr(), a.sign_in.data_ptr())
+        tuple((id(a), a.streams_or_q.data_ptr(), a.s_row.data_ptr(), a.out_signs.data_ptr(),
+               a.sign_in.data_ptr(), a.allow_split)
               for a in linears),
         tuple(dtypes),
         threshold,
@@ -197,7 +200,7 @@ def _get_gemv_plan(linears, dtypes, threshold):
             first.sign_in,
             [a.code.code_id for a in linears],
             [a.unit for a in linears],
-            [a.code.bits >= threshold for a in linears],
+            [(a.code.bits >= threshold if a.allow_split is None else bool(a.allow_split)) for a in linears],
             [dt == torch.float32 for dt in dtypes],
         )
         plans[key] = plan
@@ -311,3 +314,65 @@ def can_fuse_fitq2_linears(linears, params=None) -> bool:
         if lsign.numel() != sign_numel or (sign_numel and lsign.data_ptr() != sign_ptr):
             return False
     return True
+
+
+@torch.inference_mode()
+def quantize_model_linears_plain8(model, *, allow_split: bool = False) -> int:
+    """Convert eligible FP16/BF16 Linear layers in `model` on-the-fly to FitQ 2.0 `plain8` Int8 WMMA.
+
+    Designed for small draft models (e.g. DFlash2) on gfx12 ROCm: halves linear weight traffic,
+    enables fused Q+K+V and gate+up Fitq2GemvPlan launches, and stays compatible with HIP graph capture.
+    """
+    from ..linear import Linear
+    from .fp16 import LinearFP16
+
+    if not getattr(ext, "HAS_FITQ2_ROCM_WMMA", False):
+        return 0
+
+    converted = 0
+    seen = set()
+
+    def walk(mod):
+        nonlocal converted
+        if mod is None or id(mod) in seen:
+            return
+        seen.add(id(mod))
+        if isinstance(mod, Linear) and isinstance(mod.inner, LinearFP16) and mod.quant_type == "fp16":
+            w_kn = mod.inner.weight
+            if (
+                w_kn is not None and w_kn.is_cuda and gfx_arch(w_kn.device).startswith("gfx12") and
+                mod.inner._pinned_store is None and
+                mod.in_features == mod.in_features_unpadded and
+                mod.out_features == mod.out_features_unpadded and
+                mod.in_features % 128 == 0 and mod.out_features % 128 == 0 and
+                mod.pre_scale == 1.0 and mod.post_scale == 1.0 and mod.softcap == 0.0 and
+                not mod.lora_a_tensors
+            ):
+                w_nk = w_kn.T.float()
+                s_row = w_nk.abs().amax(dim=1).clamp(min=1e-7) / 127.0
+                q_u8 = (torch.round(w_nk / s_row[:, None]).clamp(-127, 127).to(torch.int16) + 128).to(torch.uint8).contiguous()
+                bias = mod.inner.bias
+                mod.inner = LinearFITQ2(
+                    q_u8, s_row, None, None, "plain8", unit=1, rot_in=1, rot_out=1,
+                    bias=bias, out_dtype=mod.out_dtype or torch.half, key=mod.key,
+                    allow_split=allow_split,
+                )
+                mod.quant_type = "fitq2"
+                converted += 1
+            return
+
+        before = converted
+        for child in getattr(mod, "modules", ()):
+            walk(child)
+        # Clear any FP16-compiled C++ fast-path handles on parent containers if children were quantized
+        if converted > before:
+            if getattr(mod, "bc", None) is not None:
+                mod.bc = None
+            if isinstance(getattr(mod, "bc_attn", None), dict) and mod.bc_attn:
+                mod.bc_attn.clear()
+            if isinstance(getattr(mod, "multi_gu", None), list):
+                mod.multi_gu = [None] * len(mod.multi_gu)
+
+    for m in getattr(model, "modules", ()):
+        walk(m)
+    return converted
