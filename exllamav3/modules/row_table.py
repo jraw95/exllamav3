@@ -6,6 +6,7 @@ from ..loader.safetensors import DiskTensorHandle
 from ..ext import exllamav3_ext as ext
 
 _NgramRowCache = getattr(ext, "NgramRowCache", None)
+_ngram_gather_multi_cpu = getattr(ext, "ngram_gather_multi_cpu", None)
 
 """
 Row-addressable table behind an embedding module (token embeddings, hashed n-gram embeddings),
@@ -95,6 +96,7 @@ class RowTable:
         self._executor = None
         self.prefetch_stats = {"hit": 0, "miss": 0, "retired": 0}
         self.hinted = False         # the owner announces rows ahead of their lookup (advise())
+        self._shard_meta = None     # cached (fds, offsets, num_rows, row_bytes) CPU int64 tensors for multi-shard gather
 
     @staticmethod
     def find(stc, key: str, suffix: str) -> RowTable | None:
@@ -168,6 +170,7 @@ class RowTable:
         self.num_rows = sum(s[0] for s in shapes)
         self.row_words = shapes[0][1]
         self.row_dtype = stores[0].dtype
+        self._shard_meta = None
         self._clear_cache()
 
     def open(self, stc, stream_from_disk: bool, allow_bf16: bool = False, what: str | None = None,
@@ -237,6 +240,7 @@ class RowTable:
             self._locked = []
         self.stores = None
         self._pins = []
+        self._shard_meta = None
         self._clear_cache()
 
     def export(self, stc) -> dict:
@@ -435,8 +439,27 @@ class RowTable:
             return handles, _commit, False
         return self._gather_rows_uncached(uids, out), None, False
 
+    def _get_shard_meta(self):
+        meta = self._shard_meta
+        if meta is None:
+            stores = self.stores
+            fds = torch.tensor([s._ensure_open() for s in stores], dtype = torch.int64)
+            offsets = torch.tensor([s.abs_offset for s in stores], dtype = torch.int64)
+            num_rows = torch.tensor([s.num_rows for s in stores], dtype = torch.int64)
+            row_bytes = stores[0].row_bytes
+            meta = self._shard_meta = (fds, offsets, num_rows, row_bytes)
+        return meta
+
     def _gather_rows_uncached(self, uids: torch.Tensor, out: torch.Tensor) -> list[int]:
         stores = self.stores
+        n_uids = uids.numel()
+        if not _WINDOWS and self.on_disk and n_uids <= 128 and _ngram_gather_multi_cpu is not None:
+            if n_uids == 0:
+                return []
+            fds, offsets, num_rows, row_bytes = self._get_shard_meta()
+            u_c = uids if uids.is_contiguous() else uids.contiguous()
+            h = _ngram_gather_multi_cpu(fds, offsets, num_rows, self.rows_per_shard, row_bytes, u_c, out)
+            return [h] if h else []
         if len(stores) > 1:
             # One searchsorted for every shard boundary
             bounds = torch.arange(1, len(stores), dtype = torch.int64) * self.rows_per_shard
@@ -543,8 +566,11 @@ class RowTable:
         if self._match(ids) is not None:
             return
         if self.on_disk:
-            for h in self.stores:
-                h._ensure_open()    # lazy open isn't thread-safe; do it here, not on the worker
+            if not _WINDOWS and _ngram_gather_multi_cpu is not None:
+                self._get_shard_meta()
+            else:
+                for h in self.stores:
+                    h._ensure_open()    # lazy open isn't thread-safe; do it here, not on the worker
         pin = self._acquire_pin(n)
         if self._executor is None:
             self._executor = ThreadPoolExecutor(max_workers = 1, thread_name_prefix = "row_prefetch")

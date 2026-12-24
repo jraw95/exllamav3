@@ -10,6 +10,19 @@ from .rmsnorm import RMSNorm
 from .layernorm import LayerNorm
 from ..constants import PAGE_SIZE
 from ..model.config import Config
+from ..util.tensor import g_tensor_cache, get_for_device
+
+_qsa_prep_ck_cache: dict[tuple, tuple] = {}
+_qsa_prep_helpers = None
+
+
+def _get_qsa_prep_helpers():
+    global _qsa_prep_helpers
+    if _qsa_prep_helpers is None:
+        from .attention_fn.qsa_triton import _qsa_prep_kernel
+        from .attention_fn.triton_paged import _pack_compiled_kernel, _fast_launch_triton, _get_raw_stream
+        _qsa_prep_helpers = (_qsa_prep_kernel, _pack_compiled_kernel, _fast_launch_triton, _get_raw_stream)
+    return _qsa_prep_helpers
 
 """
 QSA (Qwen sparse attention) indexer: selects which tokens each query may attend to, at 4-token
@@ -90,6 +103,9 @@ class QSAIndexer(Module):
         ))
         self.q_layernorm = _sub("q_layernorm", lambda: RMSNorm(config, f"{key}.q_layernorm", rms_norm_eps, constant_bias = 1.0))
         self.k_layernorm = _sub("k_layernorm", lambda: RMSNorm(config, f"{key}.k_layernorm", rms_norm_eps, constant_bias = 1.0))
+        self._q_norm_w_h = None
+        self._k_norm_w_h = None
+        self._up_q_cache = None
 
     # Tensor-parallel: the indexer is headless (one raw key head, per-token block selection shared
     # by all attention heads) and small; it is replicated on the rank that holds its attention
@@ -135,6 +151,9 @@ class QSAIndexer(Module):
         # The selection weights are created lazily and owned by the indexer rather than g_tensor_cache, so
         # release them with the module (layer streaming would otherwise keep one per unloaded layer)
         self._sel_w = None
+        self._q_norm_w_h = None
+        self._k_norm_w_h = None
+        self._up_q_cache = None
 
     @override
     def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
@@ -515,13 +534,29 @@ class QSAIndexer(Module):
 
     def _norm_w_half(self, which: str, device):
         """fp16 copy of a layernorm weight for the plane kernels (they add the +1 bias)."""
-        attr = f"_{which}_norm_w_h"
-        w = getattr(self, attr, None)
+        if which == "q":
+            w = self._q_norm_w_h
+            if w is None or w.device != device:
+                w = self._q_norm_w_h = self.q_layernorm.weight.data.to(device = device, dtype = torch.half).contiguous()
+            return w
+        w = self._k_norm_w_h
         if w is None or w.device != device:
-            src = self.q_layernorm if which == "q" else self.k_layernorm
-            w = src.weight.data.to(device = device, dtype = torch.half).contiguous()
-            setattr(self, attr, w)
+            w = self._k_norm_w_h = self.k_layernorm.weight.data.to(device = device, dtype = torch.half).contiguous()
         return w
+
+    def _get_up_q(self, bsz: int, seqlen: int, dev: torch.device) -> torch.Tensor:
+        R = bsz * seqlen
+        if R <= self.STATIC_ROWS:
+            gen = g_tensor_cache.gen
+            c = self._up_q_cache
+            if c is not None and c[0] == gen and c[1] == dev.index and c[2] == bsz and c[3] == seqlen:
+                return c[4]
+            q = g_tensor_cache.get_scratch(dev, R * self.n_heads * self.head_dim, torch.half, "qsa_up_q", R, self.STATIC_ROWS) \
+                .view(bsz, seqlen, self.n_heads, self.head_dim)
+            self._up_q_cache = (gen, dev.index, bsz, seqlen, q)
+            return q
+        return self._workspace(R, R * self.n_heads * self.head_dim, torch.half, "qsa_up_q", dev) \
+            .view(bsz, seqlen, self.n_heads, self.head_dim)
 
     def update_planes(
         self,
@@ -542,11 +577,9 @@ class QSAIndexer(Module):
         For decode-sized calls (seqlen <= 32) with NEOX RoPE, launches the consolidated
         _qsa_prep_kernel in a single kernel launch instead of four separate kernels.
         """
-        from .attention_fn.qsa_triton import _qsa_stage_kernel, _qsa_pool_update_kernel, _qsa_prep_kernel
-        from .attention_fn.mla_triton import _mla_plane_update_kernel
-        from ..util.tensor import get_for_device
         bsz, seqlen, _ = x.shape
         dev = x.device
+        dev_idx = dev.index
         cr, H, dk = self.compress_ratio, self.n_heads, self.head_dim
         R = bsz * seqlen
         if seqlens is None:
@@ -554,58 +587,105 @@ class QSAIndexer(Module):
         if seqlens is None or seqlens.dtype != torch.int32:
             seqlens = cache_seqlens_cpu.to(device = dev, dtype = torch.int32)
         bt = block_table if block_table.dtype == torch.int32 else block_table.int()
-        bt = bt.contiguous()
+        if not bt.is_contiguous():
+            bt = bt.contiguous()
         npr = bt.shape[1]
-        page_size = layer.raw_k.shape[1]
+        raw_k = layer.raw_k
+        pooled = layer.pooled
+        page_size = raw_k.shape[1]
 
         if qk_pre is not None:
-            qk = qk_pre.view(R, (H + 1) * dk)
-            if not qk.is_contiguous():
-                qk = qk.contiguous()
+            qk = qk_pre if qk_pre.is_contiguous() else qk_pre.contiguous()
         else:
-            qk = self.index_qk_proj.forward(x.contiguous(), params).view(R, (H + 1) * dk)
-
-        q = self._workspace(R, R * H * dk, torch.half, "qsa_up_q", dev) \
-            .view(bsz, seqlen, H, dk)
+            qk = self.index_qk_proj.forward(x if x.is_contiguous() else x.contiguous(), params)
+        qk_flat = qk.view(R, (H + 1) * dk)
 
         if (
             seqlen <= 32 and
-            os.environ.get("EXL3_QSA_FUSE_PREP", "1") != "0" and
+            os.environ.get("EXL3_QSA_FUSE_PREP") != "0" and
             int(rope.rope_settings.rope_style) == 2
         ):
-            q_progs = (seqlen * H) if need_q else 0
-            maxpools = seqlen // cr + 1
-            with torch.cuda.device(dev):
-                _qsa_prep_kernel[(bsz, q_progs + seqlen + maxpools)](
-                    qk, self._norm_w_half("q", dev), self._norm_w_half("k", dev),
-                    q, layer.raw_k.view(-1, dk), layer.pooled.view(-1, dk),
-                    rope.inv_freq, bt, seqlens, npr,
-                    page_size = page_size, P = cr, H_i = H, D = dk,
-                    ROPE_R = 2 * rope.inv_freq.numel(),
-                    attn_factor = float(rope.attn_factor),
-                    q_eps = float(self.q_layernorm.rms_norm_eps),
-                    k_eps = float(self.k_layernorm.rms_norm_eps),
-                    Q_LEN = seqlen, HAS_Q = bool(need_q),
-                    num_warps = 2, num_stages = 1,
-                )
-            return q if need_q else None
+            qw = self._q_norm_w_h
+            if qw is None or qw.device != dev:
+                qw = self._q_norm_w_h = self.q_layernorm.weight.data.to(device = dev, dtype = torch.half).contiguous()
+            kw = self._k_norm_w_h
+            if kw is None or kw.device != dev:
+                kw = self._k_norm_w_h = self.k_layernorm.weight.data.to(device = dev, dtype = torch.half).contiguous()
 
+            has_q = bool(need_q)
+            q_out = self._get_up_q(bsz, seqlen, dev) if has_q else None
+            q_arg = q_out if has_q else qk_flat
+            q_progs = (seqlen * H) if has_q else 0
+            gy = q_progs + seqlen + (seqlen // cr + 1)
+
+            inv_freq = rope.inv_freq
+            rope_r = 2 * inv_freq.numel()
+            attn_factor = float(rope.attn_factor)
+            q_eps = float(self.q_layernorm.rms_norm_eps)
+            k_eps = float(self.k_layernorm.rms_norm_eps)
+
+            prep_kernel, pack_ck, fast_launch, get_raw_stream = _get_qsa_prep_helpers()
+            prep_args = (
+                qk_flat, qw, kw, q_arg, raw_k, pooled, inv_freq, bt, seqlens, npr,
+                page_size, cr, H, dk, rope_r, attn_factor, q_eps, k_eps, seqlen, has_q,
+            )
+
+            cur_dev = torch.cuda.current_device()
+            need_dev_switch = (cur_dev != dev_idx)
+            if need_dev_switch:
+                prev_dev = torch.cuda._exchange_device(dev_idx)
+            try:
+                ptr_or = (
+                    qk_flat.data_ptr() | qw.data_ptr() | kw.data_ptr() | q_arg.data_ptr() |
+                    raw_k.data_ptr() | pooled.data_ptr() | inv_freq.data_ptr() |
+                    bt.data_ptr() | seqlens.data_ptr()
+                )
+                if (ptr_or & 15) == 0 and raw_k.is_contiguous() and pooled.is_contiguous():
+                    ck_key = (
+                        dev_idx, page_size, cr, H, dk, rope_r, attn_factor, q_eps, k_eps, seqlen, has_q,
+                        qk_flat.dtype, qw.dtype, kw.dtype, q_arg.dtype, raw_k.dtype, pooled.dtype,
+                        inv_freq.dtype, bt.dtype, seqlens.dtype,
+                    )
+                    ck_entry = _qsa_prep_ck_cache.get(ck_key)
+                    if ck_entry is not None:
+                        fast_launch(ck_entry, bsz, gy, 1, get_raw_stream(dev_idx), prep_args)
+                    else:
+                        ck = prep_kernel[(bsz, gy)](*prep_args, num_warps = 2, num_stages = 1)
+                        if ck is not None and hasattr(ck, "run"):
+                            _qsa_prep_ck_cache[ck_key] = pack_ck(ck)
+                else:
+                    prep_kernel[(bsz, gy)](
+                        qk_flat, qw, kw, q_arg, raw_k.view(-1, dk), pooled.view(-1, dk),
+                        inv_freq, bt, seqlens, npr,
+                        page_size = page_size, P = cr, H_i = H, D = dk,
+                        ROPE_R = rope_r, attn_factor = attn_factor,
+                        q_eps = q_eps, k_eps = k_eps, Q_LEN = seqlen, HAS_Q = has_q,
+                        num_warps = 2, num_stages = 1,
+                    )
+            finally:
+                if need_dev_switch:
+                    torch.cuda._maybe_exchange_device(prev_dev)
+            return q_out
+
+        from .attention_fn.qsa_triton import _qsa_stage_kernel, _qsa_pool_update_kernel
+        from .attention_fn.mla_triton import _mla_plane_update_kernel
+        q = self._get_up_q(bsz, seqlen, dev)
         kraw = self._workspace(R, R * dk, torch.half, "qsa_up_k", dev) \
             .view(bsz, seqlen, dk)
         with torch.cuda.device(dev):
             _qsa_stage_kernel[(R, H + 1)](
-                qk, self._norm_w_half("q", dev), q, kraw, R,
+                qk_flat, self._norm_w_half("q", dev), q, kraw, R,
                 eps = float(self.q_layernorm.rms_norm_eps), H_i = H, D = dk,
             )
             rope.apply(q, None, 0, seqlens, None, True)
             _mla_plane_update_kernel[(R,)](
-                kraw, layer.raw_k, bt, seqlens, npr, seqlen,
+                kraw, raw_k, bt, seqlens, npr, seqlen,
                 page_size = page_size, D = dk, DST_D = 0, DST_OFF = 0,
             )
             # MAXPOOLS is documentation of the grid height only (unused in the body); a fixed
             # value keeps one compile across chunk lengths
             _qsa_pool_update_kernel[(bsz, seqlen // cr + 1)](
-                layer.raw_k.view(-1, dk), layer.pooled.view(-1, dk), self._norm_w_half("k", dev),
+                raw_k.view(-1, dk), pooled.view(-1, dk), self._norm_w_half("k", dev),
                 rope.inv_freq, bt, seqlens, npr, seqlen,
                 page_size = page_size, P = cr, D = dk, ROPE_R = 2 * rope.inv_freq.numel(),
                 attn_factor = float(rope.attn_factor),

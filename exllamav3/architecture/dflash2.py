@@ -320,7 +320,21 @@ class DFlash2Model(Model):
         self.input_layer.embed_modules = embed_modules
         self.attached_model = weakref.ref(target)
         self.input_layer.attached_model = weakref.ref(target)
-        qmode = os.environ.get("EXL3_DFLASH2_QUANT", "0").strip().lower()
+        qmode_env = os.environ.get("EXL3_DFLASH2_QUANT")
+        if qmode_env is None:
+            from ..ext import exllamav3_ext as ext
+            from ..util.backend import ROCM, gfx_arch
+            dev = getattr(self.input_layer, "device", None)
+            is_gfx12 = (
+                ROCM and getattr(ext, "HAS_FITQ2_ROCM_WMMA", False)
+                and (
+                    (dev is not None and dev.type == "cuda" and gfx_arch(dev).startswith("gfx12"))
+                    or (dev is None and torch.cuda.is_available() and gfx_arch(torch.cuda.current_device()).startswith("gfx12"))
+                )
+            )
+            qmode = "plain8_split" if is_gfx12 else "0"
+        else:
+            qmode = qmode_env.strip().lower()
         if qmode in ("1", "int8", "plain8", "plain8_split", "plain8_a8", "w8", "w8a8"):
             from ..modules.quant.fitq2 import quantize_model_linears_plain8
             allow_split = qmode not in ("plain8_a8", "w8a8")

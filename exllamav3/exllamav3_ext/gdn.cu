@@ -1,6 +1,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp16.hpp>
 #include "activation.cuh"
+#include <ATen/ATen.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
 #include "util.h"
@@ -10,7 +11,9 @@
 #include "gdn.cuh"
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <map>
+#include <mutex>
 
 using bfloat16 = __nv_bfloat16;
 #define MAX_K_HEADS 32
@@ -4111,6 +4114,258 @@ void cuda_recurrent_gated_delta_rule_norm_kernel_128
     }
 }
 
+// Split-V (2 WGs per head) fast path for small-batch multi-token GDN scan (bsz * num_v_heads <= 32,
+// 2 <= seqlen <= 16). Doubles CU utilization (64 WGs on 64 CUs for bsz=1, Nv=32), pre-loads and
+// L2-normalizes all seqlen tokens' q/k once before the recurrent loop, and cuts the per-token loop
+// to 2 lightweight 256-thread barriers. Paired with gdn_gated_rms_norm_128_kernel for L2-resident
+// GatedRMSNorm with bit-exact parity against cuda_recurrent_gated_delta_rule_norm_kernel_128.
+template <int MODE, typename TS>
+__global__ __launch_bounds__(64 * SUBK)
+void cuda_recurrent_gated_delta_rule_splitv_kernel_128
+(
+    const bfloat16* __restrict__ mixed_qkv,     // [bsz, seqlen, 2*Nk*128 + Nv*128]
+    const float* __restrict__ g,                // [bsz, seqlen, Nv]
+    const bfloat16* __restrict__ beta,          // [bsz, seqlen, Nv]
+    void* __restrict__ recurrent_state,         // [num_rows, history_stride, Nv, 128, 128], TS elements
+    bfloat16* __restrict__ y_raw,               // [bsz, seqlen, Nv, 128], bfloat16
+    const int seqlen,
+    const int num_k_heads,
+    const int num_v_heads,
+    const float scale,
+    const int* __restrict__ slots,              // [bsz] or nullptr
+    const int history_stride,
+    const int* __restrict__ slots_in            // [bsz], SCAN_SPEC only
+)
+{
+    constexpr int HEAD_DIM = 128;
+    constexpr int HALF_V = 64;
+    constexpr int BTS = HEAD_DIM / SUBK;
+    constexpr int MAX_SPLITV_SEQLEN = 16;
+    constexpr size_t HEAD_STATE_SIZE = HEAD_DIM * HEAD_DIM;
+
+    const int bi = blockIdx.x;
+    const int head = blockIdx.y;
+    const int v_half = blockIdx.z;              // 0 or 1
+    const int group = num_v_heads / num_k_heads;
+    const int k_head = head / group;
+    const int t_local = threadIdx.x;            // 0..63
+    const int bt = threadIdx.y;                 // 0..3
+    const int v_col = v_half * HALF_V + t_local; // 0..127
+    const int lane = t_local & 31;
+    const int warp = t_local >> 5;              // 0..1
+
+    const size_t qkv_row = (size_t) (2 * num_k_heads + num_v_heads) * HEAD_DIM;
+    const size_t g_row = (size_t) num_v_heads;
+    const size_t beta_row = (size_t) num_v_heads;
+    const size_t out_row = (size_t) num_v_heads * HEAD_DIM;
+    const size_t slot_size = (size_t) history_stride * (size_t) num_v_heads * HEAD_STATE_SIZE;
+
+    const int state_slot = slots ? slots[bi] : bi;
+    TS* final_state = (TS*) recurrent_state + (size_t) state_slot * slot_size;
+    const TS* read_state = (MODE == SCAN_SPEC)
+        ? ((const TS*) recurrent_state + (size_t) slots_in[bi] * slot_size)
+        : final_state;
+
+    const bfloat16* p_qkv = mixed_qkv + (size_t) bi * seqlen * qkv_row;
+    const float* p_g = g + (size_t) bi * seqlen * g_row;
+    const bfloat16* p_beta = beta + (size_t) bi * seqlen * beta_row;
+    const size_t y_off_base = (size_t) bi * seqlen * out_row + (size_t) head * HEAD_DIM;
+
+    __shared__ float sh_q[MAX_SPLITV_SEQLEN][HEAD_DIM];
+    __shared__ float sh_k[MAX_SPLITV_SEQLEN][HEAD_DIM];
+    __shared__ float sh_dot1[SUBK][HALF_V];
+    __shared__ float sh_dot2[SUBK][HALF_V];
+    __shared__ float sh_qk_red[MAX_SPLITV_SEQLEN][2][2];
+
+    // Issue recurrent state loads before q/k pre-norm so VRAM latency overlaps L2 q/k normalization.
+    float st[BTS];
+    const size_t st_offset = (size_t) head * HEAD_STATE_SIZE + (size_t) bt * BTS * HEAD_DIM + v_col;
+    const TS* rs_in = read_state + st_offset;
+    #pragma unroll
+    for (int e = 0; e < BTS; ++e) st[e] = state_ld(rs_in + e * HEAD_DIM);
+
+    // Pre-load & L2-normalize all seqlen tokens' q and k once before the recurrent loop.
+    // All 4 bt groups cooperate across tokens (s = bt, bt+4, ...); within each bt group, warp 0
+    // handles [0..31],[64..95] and warp 1 handles [32..63],[96..127]. Reducing lo/hi separately
+    // matches the exact (w0 + w2) + (w1 + w3) reduction tree of the 128-thread kernel bit-for-bit.
+    for (int s = bt; s < seqlen; s += SUBK)
+    {
+        const bfloat16* gl_q = p_qkv + (size_t) s * qkv_row + (size_t) k_head * HEAD_DIM;
+        const bfloat16* gl_k = p_qkv + (size_t) s * qkv_row + (size_t) (num_k_heads + k_head) * HEAD_DIM;
+        const float q0 = __bfloat162float(gl_q[t_local]);
+        const float q1 = __bfloat162float(gl_q[t_local + HALF_V]);
+        const float k0 = __bfloat162float(gl_k[t_local]);
+        const float k1 = __bfloat162float(gl_k[t_local + HALF_V]);
+        sh_q[s][t_local]          = q0;
+        sh_q[s][t_local + HALF_V] = q1;
+        sh_k[s][t_local]          = k0;
+        sh_k[s][t_local + HALF_V] = k1;
+
+        float sumq0 = q0 * q0;
+        float sumq1 = q1 * q1;
+        float sumk0 = k0 * k0;
+        float sumk1 = k1 * k1;
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+        {
+            sumq0 += __shfl_xor_sync(0xffffffff, sumq0, offset);
+            sumq1 += __shfl_xor_sync(0xffffffff, sumq1, offset);
+            sumk0 += __shfl_xor_sync(0xffffffff, sumk0, offset);
+            sumk1 += __shfl_xor_sync(0xffffffff, sumk1, offset);
+        }
+        if (lane == 0)
+        {
+            sh_qk_red[s][0][warp] = sumq0 + sumq1;
+            sh_qk_red[s][1][warp] = sumk0 + sumk1;
+        }
+    }
+    __syncthreads();
+
+    for (int s = bt; s < seqlen; s += SUBK)
+    {
+        const float sumq = sh_qk_red[s][0][0] + sh_qk_red[s][0][1];
+        const float sumk = sh_qk_red[s][1][0] + sh_qk_red[s][1][1];
+        const float inv_q = rsqrtf(sumq + 1e-6f);
+        const float inv_k = rsqrtf(sumk + 1e-6f);
+        sh_q[s][t_local]          *= inv_q;
+        sh_q[s][t_local + HALF_V] *= inv_q;
+        sh_k[s][t_local]          *= inv_k;
+        sh_k[s][t_local + HALF_V] *= inv_k;
+    }
+    __syncthreads();
+
+    for (int s = 0; s < seqlen; ++s)
+    {
+        const bfloat16* gl_v = p_qkv + (size_t) (2 * num_k_heads + head) * HEAD_DIM;
+        const float* sh_k_rd = sh_k[s] + bt * BTS;
+        const float* sh_q_rd = sh_q[s] + bt * BTS;
+
+        const float g_h = __expf(p_g[head]);
+        const float beta_h = __bfloat162float(p_beta[head]);
+        const float v_in = __bfloat162float(gl_v[v_col]);
+
+        {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int e = 0; e < BTS; ++e)
+                sum = fmaf(sh_k_rd[e], st[e], sum);
+            sh_dot1[bt][t_local] = sum;
+        }
+        __syncthreads();
+
+        {
+            float dot1 = (sh_dot1[0][t_local] + sh_dot1[1][t_local]) + (sh_dot1[2][t_local] + sh_dot1[3][t_local]);
+            float v = v_in - dot1 * g_h;
+            float v_beta = v * beta_h;
+            float v_out = 0.0f;
+            #pragma unroll
+            for (int e = 0; e < BTS; ++e)
+            {
+                float state = fmaf(st[e], g_h, sh_k_rd[e] * v_beta);
+                st[e] = state;
+                v_out = fmaf(sh_q_rd[e], state, v_out);
+            }
+            sh_dot2[bt][t_local] = v_out;
+        }
+        __syncthreads();
+
+        // sh_dot1 and sh_dot2 are disjoint: bt > 0 proceeds to s+1's sh_dot1 write and waits at
+        // s+1's first barrier before writing sh_dot2, so bt == 0 finishes reading sh_dot2[s] safely
+        // with no third barrier.
+        if (bt == 0)
+        {
+            float v_out = (sh_dot2[0][t_local] + sh_dot2[1][t_local]) + (sh_dot2[2][t_local] + sh_dot2[3][t_local]);
+            const size_t tok_off = y_off_base + (size_t) s * out_row + v_col;
+            y_raw[tok_off] = __float2bfloat16_rz(v_out * scale);
+        }
+
+        p_qkv += qkv_row;
+        p_g += g_row;
+        p_beta += beta_row;
+    }
+
+    TS* rs_out = final_state + st_offset;
+    #pragma unroll
+    for (int e = 0; e < BTS; ++e) state_st(rs_out + e * HEAD_DIM, st[e]);
+}
+
+// L2-resident GatedRMSNorm epilogue for the split-V GDN fast path (128-element heads, silu/sigmoid gate).
+// Matches the epilogue math and reduction order of cuda_recurrent_gated_delta_rule_norm_kernel_128 bit-for-bit.
+__global__ __launch_bounds__(128)
+void gdn_gated_rms_norm_128_kernel
+(
+    const bfloat16* __restrict__ y_raw,         // [rows, 128]
+    const void* __restrict__ z,                 // [rows, 128], float or bfloat16
+    const void* __restrict__ norm_w,            // [128], float or bfloat16
+    void* __restrict__ out_norm,                // [rows, 128], half or float
+    const float norm_eps,
+    const float norm_bias,
+    const bool z_fp32,
+    const bool norm_w_fp32,
+    const bool out_fp32,
+    const bool gate_sigmoid
+)
+{
+    constexpr int HEAD_DIM = 128;
+    const int row = blockIdx.x;
+    const int t = threadIdx.x;                  // 0..127
+    const int lane = t & 31;
+    const int warp = t >> 5;                    // 0..3
+
+    __shared__ float sh_yred[4];
+
+    const size_t tok_off = (size_t) row * HEAD_DIM + t;
+    const float y_val = __bfloat162float(y_raw[tok_off]);
+    const float w_norm = (norm_w_fp32 ? ((const float*) norm_w)[t] : __bfloat162float(((const bfloat16*) norm_w)[t])) + norm_bias;
+    const float zv = z_fp32 ? ((const float*) z)[tok_off] : __bfloat162float(((const bfloat16*) z)[tok_off]);
+
+    float sumy = y_val * y_val;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        sumy += __shfl_xor_sync(0xffffffff, sumy, offset);
+    if (lane == 0)
+        sh_yred[warp] = sumy;
+    __syncthreads();
+
+    const float tot = (sh_yred[0] + sh_yred[2]) + (sh_yred[1] + sh_yred[3]);
+    const float rmf = rsqrtf(tot * (1.0f / (float) HEAD_DIM) + norm_eps);
+    const float sig_z = _sigmoid_fast_exp(zv);
+    const float gate_z = gate_sigmoid ? sig_z : (zv * sig_z);
+    const float res = (y_val * w_norm * rmf) * gate_z;
+    if (out_fp32) ((float*) out_norm)[tok_off] = res;
+    else          ((half*) out_norm)[tok_off] = __float2half_rn(res);
+}
+
+static bfloat16* gdn_splitv_y_raw_ptr
+(
+    const at::Tensor& ref,
+    int64_t numel,
+    cudaStream_t stream,
+    at::Tensor& cap_holder
+)
+{
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+                            cap_st != cudaStreamCaptureStatusNone);
+    const int dev_idx = ref.device().index();
+    if (capturing || dev_idx < 0 || dev_idx >= 16)
+    {
+        cap_holder = at::empty({numel}, ref.options().dtype(at::kBFloat16));
+        return (bfloat16*) cap_holder.data_ptr();
+    }
+
+    static std::mutex mtx;
+    // Heap-allocated so static teardown after CUDA/HIP allocator shutdown cannot crash on exit.
+    static auto* pool = new std::array<at::Tensor, 16>();
+    std::lock_guard<std::mutex> lock(mtx);
+    at::Tensor& buf = (*pool)[dev_idx];
+    if (!buf.defined() || buf.numel() < numel)
+    {
+        buf = at::empty({numel}, ref.options().dtype(at::kBFloat16));
+    }
+    return (bfloat16*) buf.data_ptr();
+}
+
 static void cuda_recurrent_gated_delta_rule_norm
 (
     const at::Tensor& mixed_qkv,
@@ -4190,6 +4445,58 @@ static void cuda_recurrent_gated_delta_rule_norm
     const bool out_fp32 = out_norm.scalar_type() == at::kFloat;
     const int history_stride = (int) recurrent_state.size(1);
     const float scale = 1.0f / sqrtf((float) HEAD_DIM);
+
+    const char* split_v_env = std::getenv("EXL3_GDN_SPLIT_V");
+    const bool split_v_enabled = !(split_v_env && split_v_env[0] == '0' && split_v_env[1] == '\0');
+    const bool use_split_v = split_v_enabled &&
+                             (bsz > 0) &&
+                             (bsz * num_v_heads <= 32) &&
+                             (seqlen >= 2) &&
+                             (seqlen <= 16);
+
+    if (use_split_v)
+    {
+        at::Tensor cap_y_raw;
+        bfloat16* y_raw_ptr = gdn_splitv_y_raw_ptr(mixed_qkv, expected_out, stream, cap_y_raw);
+
+        dim3 blocks(bsz, num_v_heads, 2);
+        dim3 threads(64, SUBK);
+
+        #define LAUNCH_SPLITV_SCAN(MODE, TS)                                                            \
+            cuda_recurrent_gated_delta_rule_splitv_kernel_128<MODE, TS><<<blocks, threads, 0, stream>>>(\
+                (const bfloat16*) mixed_qkv.data_ptr(),                                                 \
+                (const float*) g.data_ptr(),                                                            \
+                (const bfloat16*) beta.data_ptr(),                                                      \
+                (void*) recurrent_state.data_ptr(),                                                     \
+                y_raw_ptr,                                                                              \
+                seqlen, num_k_heads, num_v_heads,                                                       \
+                scale,                                                                                  \
+                slots_ptr, history_stride, slots_in_ptr)
+
+        if (!history)
+        {
+            if (state_half) LAUNCH_SPLITV_SCAN(SCAN_INPLACE, __half);
+            else            LAUNCH_SPLITV_SCAN(SCAN_INPLACE, float);
+        }
+        else
+        {
+            if (state_half) LAUNCH_SPLITV_SCAN(SCAN_SPEC, __half);
+            else            LAUNCH_SPLITV_SCAN(SCAN_SPEC, float);
+        }
+        #undef LAUNCH_SPLITV_SCAN
+        cuda_check(cudaPeekAtLastError());
+
+        const int norm_rows = bsz * seqlen * num_v_heads;
+        gdn_gated_rms_norm_128_kernel<<<norm_rows, HEAD_DIM, 0, stream>>>(
+            y_raw_ptr,
+            (const void*) z.data_ptr(),
+            (const void*) norm_w.data_ptr(),
+            (void*) out_norm.data_ptr(),
+            norm_eps, norm_bias,
+            z_fp32, norm_w_fp32, out_fp32, gate_sigmoid);
+        cuda_check(cudaPeekAtLastError());
+        return;
+    }
 
     dim3 blocks(bsz, num_v_heads, 1);
     dim3 threads(HEAD_DIM, SUBK);

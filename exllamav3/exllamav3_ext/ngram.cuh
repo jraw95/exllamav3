@@ -114,6 +114,17 @@ int64_t ngram_gather_start_cpu
     at::Tensor out
 );
 
+int64_t ngram_gather_multi_cpu
+(
+    const at::Tensor& fds,
+    const at::Tensor& base_offsets,
+    const at::Tensor& num_rows_per_shard,
+    int64_t rows_per_shard,
+    int64_t row_bytes,
+    const at::Tensor& uids,
+    at::Tensor out
+);
+
 void ngram_gather_wait_cpu
 (
     int64_t handle

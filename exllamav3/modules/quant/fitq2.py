@@ -35,6 +35,23 @@ def _had(x, words, *, post=False):
     return y
 
 
+def _plain8_to_2d(t: torch.Tensor) -> torch.Tensor:
+    if t.ndim == 3:
+        tn, tk, _ = t.shape
+        return t.unflatten(2, (16, 16)).permute(0, 2, 1, 3).reshape(tn * 16, tk * 16).contiguous()
+    return t
+
+
+def pack_plain8_tiled(q_nk: torch.Tensor) -> torch.Tensor:
+    """Pack 2D uint8 [N, K] plain8 weights into coalesced N-major 3D [N/16, K/16, 256] WMMA tiles."""
+    if q_nk.ndim != 2 or q_nk.dtype != torch.uint8:
+        raise ValueError("pack_plain8_tiled requires 2D uint8 [N, K]")
+    n, k = q_nk.shape
+    if n % 16 or k % 16:
+        raise ValueError("pack_plain8_tiled requires N and K divisible by 16")
+    return q_nk.contiguous().view(n // 16, 16, k // 16, 16).permute(0, 2, 1, 3).reshape(n // 16, k // 16, 256).contiguous()
+
+
 class LinearFITQ2(torch.nn.Module):
     """Inference-only projection from K inputs to N outputs.
 
@@ -51,15 +68,22 @@ class LinearFITQ2(torch.nn.Module):
         super().__init__()
         self.code = resolve_fitq2_code(code.code_id if isinstance(code, Fitq2CodeSpec) else code)
         device = streams_or_q.device
+        self._is_plain8_tiled = False
         if self.code.words:
             if (streams_or_q.ndim != 3 or streams_or_q.dtype not in (torch.int16, torch.int32, torch.uint32)
                     or streams_or_q.size(2) * streams_or_q.element_size() != self.code.words * 4):
                 raise ValueError("Invalid FitQ2 stream shape or dtype")
             k, n = (d * 16 for d in streams_or_q.shape[:2])
         else:
-            if streams_or_q.ndim != 2 or streams_or_q.dtype != torch.uint8 or unit not in (None, 1):
-                raise ValueError("plain8 requires uint8 [N,K] and unit 1")
-            n, k = streams_or_q.shape
+            if streams_or_q.dtype != torch.uint8 or unit not in (None, 1):
+                raise ValueError("plain8 requires uint8 [N,K] or [N/16,K/16,256] and unit 1")
+            if streams_or_q.ndim == 2:
+                n, k = streams_or_q.shape
+            elif streams_or_q.ndim == 3 and streams_or_q.size(2) == 256:
+                n, k = streams_or_q.size(0) * 16, streams_or_q.size(1) * 16
+                self._is_plain8_tiled = True
+            else:
+                raise ValueError("plain8 requires uint8 [N,K] or [N/16,K/16,256] and unit 1")
         self.unit = (self.code.unit_f32 or 1.0) if unit is None else float(unit)
         if not math.isfinite(self.unit) or self.unit <= 0:
             raise ValueError("Expected a positive finite unit")
@@ -136,6 +160,8 @@ class LinearFITQ2(torch.nn.Module):
             cn = n1 - n0
             if self.code.words:
                 src_slice = self.streams_or_q[:, n0 // 16:n1 // 16, :].contiguous()
+            elif self._is_plain8_tiled:
+                src_slice = _plain8_to_2d(self.streams_or_q[n0 // 16:n1 // 16, :, :])
             else:
                 src_slice = self.streams_or_q[n0:n1, :].contiguous()
             w_rot = torch.empty((cn, k), dtype=torch.half, device=dev)
@@ -149,7 +175,8 @@ class LinearFITQ2(torch.nn.Module):
     def _reference(self, xh, out_dtype=None):
         w = xh.new_empty((self.out_features, self.in_features))
         override = self.unit if self.code.words else 0.0
-        ext.fitq2_reconstruct_rotated_fp16(self.streams_or_q, self.s_row, w, self.code.code_id, override)
+        src = _plain8_to_2d(self.streams_or_q) if self._is_plain8_tiled else self.streams_or_q
+        ext.fitq2_reconstruct_rotated_fp16(src, self.s_row, w, self.code.code_id, override)
         # Native [N,K] reconstruction, NT GEMM via the transposed view.
         y = torch.mm(xh, w.T)
         return _had(y, self.out_signs, post=True).to(out_dtype or self.out_dtype)
@@ -227,14 +254,17 @@ def _prefill(linears, x, hb_idx, dtypes):
     high = torch.empty_like(tile) if hb_idx is not None else None
     sx, cs = x.new_empty((2, m), dtype=torch.float32).unbind()
     ext.fitq2_rot_quant_tile_i8(x, linears[0].sign_in, tile, sx, cs, high, hb_idx)
-    slab = x.new_empty(k * width, dtype=torch.uint8)
+    slab = None if all(a._is_plain8_tiled for a in linears) else x.new_empty(k * width, dtype=torch.uint8)
     outputs = []
     for a, dt in zip(linears, dtypes):
         y = x.new_empty((m, a.out_features), dtype=dt)
         for start in range(0, a.out_features, width):
             end = min(start + width, a.out_features)
-            w = slab[:k * (end - start)].view(k // 16, (end - start) // 16, 256)
-            ext.fitq2_decode_u8_slice(a.streams_or_q, w, a.code.code_id, start)
+            if a._is_plain8_tiled:
+                w = a.streams_or_q[start // 16:end // 16].transpose(0, 1).contiguous()
+            else:
+                w = slab[:k * (end - start)].view(k // 16, (end - start) // 16, 256)
+                ext.fitq2_decode_u8_slice(a.streams_or_q, w, a.code.code_id, start)
             dest = y if width >= a.out_features else y.new_empty((m, end - start))
             ext.fitq2_igemm_tiled(w, tile, sx, cs, a.s_row[start:end], a.out_signs[start // 32:end // 32],
                                   dest, a.unit, a.code.centre, high, hb_idx)
@@ -350,7 +380,9 @@ def quantize_model_linears_plain8(model, *, allow_split: bool = False) -> int:
             ):
                 w_nk = w_kn.T.float()
                 s_row = w_nk.abs().amax(dim=1).clamp(min=1e-7) / 127.0
-                q_u8 = (torch.round(w_nk / s_row[:, None]).clamp(-127, 127).to(torch.int16) + 128).to(torch.uint8).contiguous()
+                q_u8 = pack_plain8_tiled(
+                    (torch.round(w_nk / s_row[:, None]).clamp(-127, 127).to(torch.int16) + 128).to(torch.uint8)
+                )
                 bias = mod.inner.bias
                 mod.inner = LinearFITQ2(
                     q_u8, s_row, None, None, "plain8", unit=1, rot_in=1, rot_out=1,
@@ -375,4 +407,119 @@ def quantize_model_linears_plain8(model, *, allow_split: bool = False) -> int:
 
     for m in getattr(model, "modules", ()):
         walk(m)
+    return converted
+
+
+@torch.inference_mode()
+def predecode_dense_core_fitq2_to_plain8_tiled(model) -> int:
+    """Pre-decode dense core fq6 FitQ 2.0 linears (GDN/Attn) into bit-exact coalesced plain8_tiled.
+
+    Skips BlockSparseMLP (routed and shared experts), lm_head, and oversized projections (>32M weights),
+    and requires >= 3.5 GiB free VRAM on the target device. Controlled by EXL3_FITQ2_CORE_PLAIN8 (default "0")
+    and EXL3_FITQ2_CORE_PLAIN8_SPLIT (default "1").
+    """
+    if os.environ.get("EXL3_FITQ2_CORE_PLAIN8", "0").strip().lower() in ("0", "false", "no", "off"):
+        return 0
+    if not getattr(ext, "HAS_FITQ2_ROCM_WMMA", False):
+        return 0
+
+    from ..block_sparse_mlp import BlockSparseMLP
+    from ..linear import Linear
+
+    allow_split = os.environ.get("EXL3_FITQ2_CORE_PLAIN8_SPLIT", "1").strip().lower() not in ("0", "false", "no", "off")
+    logit_idx = getattr(model, "logit_layer_idx", None)
+
+    candidates = []
+    visited_fitq2 = []
+    seen = set()
+
+    def walk(mod):
+        if mod is None or id(mod) in seen:
+            return
+        seen.add(id(mod))
+        if isinstance(mod, BlockSparseMLP):
+            return
+        key = getattr(mod, "key", None) or ""
+        if "lm_head" in key or getattr(mod, "caps", {}).get("logits_output"):
+            return
+        if isinstance(mod, Linear):
+            inner = mod.inner
+            if mod.quant_type == "fitq2" and isinstance(inner, LinearFITQ2):
+                visited_fitq2.append(inner)
+                src = inner.streams_or_q
+                if (
+                    src is not None and src.is_cuda and gfx_arch(src.device).startswith("gfx12") and
+                    inner.code.words > 0 and inner.code.code_id == 1046 and
+                    mod.in_features * mod.out_features <= 32_000_000
+                ):
+                    centre_shift = int(round(128.0 - inner.code.centre))
+                    if abs(inner.code.centre + centre_shift - 128.0) < 1e-6:
+                        candidates.append((mod, centre_shift))
+            return
+        for child in getattr(mod, "modules", ()):
+            walk(child)
+
+    for idx, top_mod in enumerate(getattr(model, "modules", ())):
+        if idx == logit_idx:
+            continue
+        walk(top_mod)
+
+    if not candidates:
+        return 0
+
+    # Drop any cached GEMV plans (e.g. from autosplit measuring forwards) so replaced tensors free immediately
+    for inner in visited_fitq2:
+        inner._gemv_plans = None
+
+    min_free_start = int(3.5 * (1 << 30))
+    min_free_floor = int(2.5 * (1 << 30))
+    dev_budget: dict[torch.device, int | None] = {}
+    converted = 0
+
+    for mod, centre_shift in candidates:
+        inner = mod.inner
+        dev = inner.streams_or_q.device
+        if dev not in dev_budget:
+            free_bytes, _ = torch.cuda.mem_get_info(dev)
+            if free_bytes < min_free_start:
+                torch.cuda.empty_cache()
+                free_bytes, _ = torch.cuda.mem_get_info(dev)
+            dev_budget[dev] = free_bytes if free_bytes >= min_free_start else None
+
+        remaining = dev_budget[dev]
+        if remaining is None:
+            continue
+
+        k, n = inner.in_features, inner.out_features
+        old_bytes = inner.streams_or_q.numel() * inner.streams_or_q.element_size()
+        delta_bytes = max(0, k * n - old_bytes)
+        if remaining - delta_bytes < min_free_floor:
+            dev_budget[dev] = None
+            continue
+
+        w_k_major = torch.empty((k // 16, n // 16, 256), dtype=torch.uint8, device=dev)
+        ext.fitq2_decode_u8_slice(inner.streams_or_q, w_k_major, inner.code.code_id, 0)
+        w_k_major.add_(centre_shift)
+        w_u8 = w_k_major.transpose(0, 1).contiguous()
+        del w_k_major
+        s_row_new = (inner.s_row.float() * inner.unit).contiguous()
+        mod.inner = LinearFITQ2(
+            w_u8,
+            s_row_new,
+            inner.sign_in,
+            inner.out_signs,
+            "plain8",
+            unit=1,
+            rot_in=inner.rot_in,
+            rot_out=inner.rot_out,
+            bias=inner.bias,
+            out_dtype=inner.out_dtype,
+            key=inner.key,
+            allow_split=allow_split,
+        )
+        inner.unload()
+        del inner, w_u8, s_row_new
+        dev_budget[dev] = remaining - delta_bytes
+        converted += 1
+
     return converted

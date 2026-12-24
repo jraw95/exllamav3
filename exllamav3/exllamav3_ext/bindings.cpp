@@ -129,6 +129,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("sign_in_gu"), py::arg("sign_in_down"), py::arg("out"), py::arg("num_experts"),
           py::arg("top_k"), py::arg("k_in"), py::arg("interm"), py::arg("h_out"), py::arg("act_type"),
           py::arg("act_limit"), py::arg("allow_split_gu") = true, py::arg("allow_split_dn") = true);
+    m.def("fitq2_moe_scratch_epoch", &fitq2::fitq2_moe_scratch_epoch,
+          py::arg("device") = 0);
     py::class_<fitq2::Fitq2GemvPlan>(m, "Fitq2GemvPlan")
         .def(py::init<const fitq2::Tensors&, const fitq2::Tensors&, const fitq2::Tensors&, at::Tensor,
                       const std::vector<int>&, const std::vector<float>&, const std::vector<bool>&,
@@ -207,6 +209,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("ngram_hash_cpu", &ngram_hash_cpu, "ngram_hash_cpu");
     m.def("ngram_gather_cpu", &ngram_gather_cpu, "ngram_gather_cpu");
     m.def("ngram_gather_start_cpu", &ngram_gather_start_cpu, "ngram_gather_start_cpu");
+    m.def("ngram_gather_multi_cpu", &ngram_gather_multi_cpu, "ngram_gather_multi_cpu");
     m.def("ngram_gather_wait_cpu", &ngram_gather_wait_cpu, "ngram_gather_wait_cpu");
     m.def("ngram_dequant", &ngram_dequant, "ngram_dequant");
     py::class_<NgramRowCache>(m, "NgramRowCache")
@@ -236,6 +239,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("gr_mix", &gr_mix, "gr_mix",
           py::arg("streams"), py::arg("wstreams"), py::arg("fn"), py::arg("upt"), py::arg("w"),
           py::arg("rms_eps"), py::arg("dots"), py::arg("post"), py::arg("mixed"),
+          py::arg("y_prev") = py::none(), py::arg("post_prev") = py::none());
+    m.def("gr_mix_fp16_pk", &gr_mix_fp16_pk, "gr_mix_fp16_pk",
+          py::arg("streams"), py::arg("wstreams"), py::arg("fn_pk"), py::arg("upt_pk"),
+          py::arg("w"), py::arg("rms_eps"), py::arg("LR"), py::arg("M"),
+          py::arg("dots"), py::arg("post"), py::arg("mixed"),
           py::arg("y_prev") = py::none(), py::arg("post_prev") = py::none());
     m.def("gr_mix_tiled", &gr_mix_tiled, "gr_mix_tiled",
           py::arg("streams"), py::arg("w"), py::arg("proj_i8"), py::arg("proj_sb"),

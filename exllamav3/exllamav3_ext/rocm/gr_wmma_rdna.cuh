@@ -2,16 +2,18 @@
 
 // Native RDNA4 (gfx12) FP16 WMMA / fdot2 decode kernels for GatedResidual (R = 1..16, H = 4):
 //
-// Fused single-launch path (default ON; kill switch EXL3_GR_ROCM_FUSED=0):
+// Fused single-launch paths (kill switches EXL3_GR_ROCM_FUSED=0 / EXL3_GR_ROCM_FP16_PK=0):
 //   - gr_mix_fused_r1_rocm_kernel: 1-launch persistent grid (1 block/CU, 256 threads) for R = 1
 //     fusing (optional fold_apply + RMSNorm) -> 4-row-in-flight v_dot2_f32_f16 dots ->
 //     4-int4-in-flight v_dot2_f32_f16 up-gate + SiLU/post/mixed with zero LDS transpose.
 //   - gr_mix_fused_wmma_rocm_kernel: 1-launch persistent grid (1 block/CU, 256 threads) for R = 2..16
-//     fusing (optional fold_apply + RMSNorm) -> full 16x16x16 FP16 WMMA dots (JB=16, coalesced LDS
-//     normed_h, 16-block fdot2 tail for inject rows) -> double-buffered 32-col/block FP16 WMMA
-//     finalize (2x upt prefetch overlapped with t_sh SiLU, vectorized mixed stores).
+//     fallback operating directly on unpacked fn/upt (36 KB LDS).
+//   - gr_mix_fused_fp16_pk_rocm_kernel: 1-launch persistent grid (up to 3 blocks/CU = 192 WGs on
+//     R9700, 12.5 KB LDS) for R = 2..16 using exact pre-packed FP16 WMMA weights (fn_pk, upt_pk)
+//     with zero __byte_perm, zero LDS B-staging, zero m_rem tail stall, 2-way K-split Phase 2,
+//     and 4-deep int4 burst prefetch.
 //   Synchronization between phases uses a self-resetting agent-scope sense-reversing grid barrier
-//   (1 block/CU <= max_active_blocks_per_cu, matching coop_autotune.cuh's ROCm co-residency rule).
+//   (blocks/CU <= max_active_blocks_per_cu, matching coop_autotune.cuh's ROCm co-residency rule).
 
 #if defined(__GFX12__)
 using gr_half2_t = _Float16 __attribute__((ext_vector_type(2)));
@@ -876,19 +878,24 @@ static inline bool gr_rocm_fused_device_info(int device, int* out_num_cus)
     return cached_cus[device] >= 4;
 }
 
-static inline bool gr_rocm_fused_kernel_resident(int device, int slot, const void* func)
+static inline int gr_rocm_fused_kernel_max_blocks(int device, int slot, const void* func)
 {
-    static int cached_ok[GR_MAX_DEVICES][4] = {};
-    static bool known[GR_MAX_DEVICES][4] = {};
-    if (device < 0 || device >= GR_MAX_DEVICES || slot < 0 || slot >= 4) return false;
+    static int cached_max[GR_MAX_DEVICES][6] = {};
+    static bool known[GR_MAX_DEVICES][6] = {};
+    if (device < 0 || device >= GR_MAX_DEVICES || slot < 0 || slot >= 6) return 0;
     if (!known[device][slot])
     {
         int max_blocks = 0;
         cudaError_t err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks, func, 256, 0);
-        cached_ok[device][slot] = (err == cudaSuccess && max_blocks >= 1) ? 1 : 0;
+        cached_max[device][slot] = (err == cudaSuccess && max_blocks >= 1) ? max_blocks : 0;
         known[device][slot] = true;
     }
-    return cached_ok[device][slot] != 0;
+    return cached_max[device][slot];
+}
+
+static inline bool gr_rocm_fused_kernel_resident(int device, int slot, const void* func)
+{
+    return gr_rocm_fused_kernel_max_blocks(device, slot, func) >= 1;
 }
 
 static inline bool gr_mix_fused_rocm_try
@@ -963,4 +970,423 @@ static inline bool gr_mix_fused_rocm_try
     if ((size_t) R * (LR + 8) > 12288) return false;
     return hout ? try_launch(std::false_type{}, std::true_type{}, 2)
                 : try_launch(std::false_type{}, std::false_type{}, 3);
+}
+
+// =============================================================================
+// Native RDNA4 (gfx12) Exact Pre-Packed FP16 WMMA fused decode kernel for GatedResidual
+// (R = 2..16, H = 4, D % 64 == 0, LR >= 16, LR % 16 == 0, R * (LR + 8) <= 4224).
+//
+// Pre-packed FP16 weights match the exact gfx1201 v_wmma_f32_16x16x16_f16 lane layout,
+// eliminating ALL runtime __byte_perm transposes, LDS B-staging, and m_rem tail stalls
+// at zero quality loss (exact FP16 parity vs gr_mix):
+//   - fn_pk:  [n_full, H, D/16, 2(hw), 16(row), 8(k8)] half (M_pad = ceil16(M), zero-padded)
+//             -> lane = hw * 16 + row loads 16B (8 halves) = 1 FP16 WMMA B operand
+//   - upt_pk: [H, D/16, LR/16, 2(hw), 16(col), 8(k8)] half
+//             -> lane = hw * 16 + col loads 16B (8 halves) = 1 FP16 WMMA B operand
+// Static LDS = 12,544 B (19.1% of 64 KB CU LDS -> 3 WGs/CU = 192 WGs on R9700 ->
+// single-wave 2-way K-split Phase 2 + single-wave 16-col/WG Phase 3 with 4-deep int4 bursts).
+// =============================================================================
+
+template <bool HALF_OUT>
+__global__ __launch_bounds__(256, 3)
+void gr_mix_fused_fp16_pk_rocm_kernel
+(
+    float* __restrict__ streams,           // (R, 4, D)
+    const float* __restrict__ wstreams,    // (R, 4, D) or null
+    const half* __restrict__ fn_pk,        // (n_full, 4, D/16, 2, 16, 8)
+    const half* __restrict__ upt_pk,       // (4, D/16, LR/16, 2, 16, 8)
+    const half* __restrict__ w,            // (4 * D)
+    const void* __restrict__ y_prev,       // (R, D) or null
+    const float* __restrict__ post_prev,   // (R, 4) or null
+    half* __restrict__ normed_h,           // (R, 4, D) scratch
+    float* __restrict__ dots,              // (R, M + 1, 4) scratch (K-half 0 or full)
+    float* __restrict__ dots_split,        // (R, M + 1, 4) scratch (K-half 1 when K-split)
+    float* __restrict__ post,              // (R, 4) or null
+    void* __restrict__ mixed,              // (R, D) half or float
+    int* __restrict__ barrier,             // (2) agent-scope sense-reversing barrier
+    const int M,
+    const int n_full,
+    const int D,
+    const int LR,
+    const int R,
+    const float rms_eps,
+    const int norm_mode
+)
+{
+#if defined(__GFX12__)
+    constexpr int H = 4;
+    constexpr int NWARPS = 8;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;             // 0..7
+    const int lane = tid & 31;             // 0..31
+    const int row = lane & 15;             // 0..15 (M/N lane index)
+    const int hw = lane >> 4;              // 0..1  (K-half 0..7 vs 8..15)
+    const int k0_lane = hw * 8;            // 0 or 8
+
+    // 12,544 B total unioned static LDS (19.1% of 64 KB CU LDS -> allows 3 WGs/CU).
+    __shared__ __align__(16) union {
+        float sq[8];
+        float p2_red[NWARPS][16][16];      // 8,192 B
+        struct {
+            float o[H][16][16];            // 4,096 B
+            _Float16 t_sh[4224];           // 8,448 B (R * (LR + 8) <= 4224; R=16, LR=256 -> 4224)
+        } p3;
+    } sh;
+
+    const gr_half8_t zero_h8 = {
+        (_Float16) 0, (_Float16) 0, (_Float16) 0, (_Float16) 0,
+        (_Float16) 0, (_Float16) 0, (_Float16) 0, (_Float16) 0
+    };
+
+    // -------------------------------------------------------------------------
+    // Phase 1: optional fold_apply + exact FP32 RMSNorm -> normed_h[R, 4, D]
+    // -------------------------------------------------------------------------
+    gr_fused_norm_phase1(streams, wstreams, w, y_prev, post_prev, normed_h, sh.sq, R, D, rms_eps, norm_mode);
+    gr_grid_barrier(gridDim.x, barrier);
+
+    // -------------------------------------------------------------------------
+    // Phase 2: 2-way K-split direct coalesced FP16 WMMA dots (zero LDS B,
+    //          4-deep int4 prefetch burst, zero m_rem tail via M_pad padding)
+    // -------------------------------------------------------------------------
+    const int total_full_tiles = n_full * H;
+    const int n_k16 = D >> 4;
+    const bool do_ksplit = (dots_split != nullptr) && (gridDim.x > total_full_tiles)
+                        && (n_k16 >= 2) && ((n_k16 & 1) == 0);
+    {
+        const size_t tile_stride_i4 = (size_t) n_k16 * 32;
+        const int half_k16 = n_k16 >> 1;
+        const int total_work = do_ksplit ? (total_full_tiles << 1) : total_full_tiles;
+
+        for (int work = blockIdx.x; work < total_work; work += gridDim.x)
+        {
+            const int tile = do_ksplit ? (work >> 1) : work;
+            const int kh   = do_ksplit ? (work & 1)  : 0;
+            const int jb_idx = tile >> 2;
+            const int h = tile & 3;
+            const int j0 = jb_idx << 4;
+
+            const int k16_begin = do_ksplit ? (kh * half_k16) : 0;
+            const int k16_end   = do_ksplit ? (k16_begin + half_k16) : n_k16;
+
+            const int4* fn_tile = (const int4*) fn_pk + (size_t) tile * tile_stride_i4;
+            const half* nh_row = (row < R) ? (normed_h + ((size_t) row * H + h) * D + k0_lane) : nullptr;
+
+            gr_float8_t acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+            auto run_k16_step = [&](int k16_val, int4 w_val) {
+                const gr_half8_t a_v = nh_row ? *(const gr_half8_t*) (nh_row + ((size_t) k16_val << 4)) : zero_h8;
+                gr_half8_t b_v;
+                __builtin_memcpy(&b_v, &w_val, sizeof(b_v));
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b_v, a_v, acc);
+            };
+
+            int k16 = k16_begin + warp;
+            if (((k16_end - k16_begin) & 31) == 0)
+            {
+                // 4-deep int4 burst prefetch (D=2048 K-split k16_span=64 -> 2 bursts of 4 int4/warp).
+                for (; k16 < k16_end; k16 += 4 * NWARPS)
+                {
+                    const int4* fn_w = fn_tile + (size_t) k16 * 32 + lane;
+                    const int4 w0 = fn_w[0];
+                    const int4 w1 = fn_w[256];
+                    const int4 w2 = fn_w[512];
+                    const int4 w3 = fn_w[768];
+                    run_k16_step(k16 +  0, w0);
+                    run_k16_step(k16 +  8, w1);
+                    run_k16_step(k16 + 16, w2);
+                    run_k16_step(k16 + 24, w3);
+                }
+            }
+            else
+            {
+                int4 w_cur = (k16 < k16_end) ? fn_tile[(size_t) k16 * 32 + lane] : make_int4(0, 0, 0, 0);
+                for (; k16 < k16_end; k16 += NWARPS)
+                {
+                    const int k16_nxt = k16 + NWARPS;
+                    const int4 w_nxt = (k16_nxt < k16_end) ? fn_tile[(size_t) k16_nxt * 32 + lane] : make_int4(0, 0, 0, 0);
+                    run_k16_step(k16, w_cur);
+                    w_cur = w_nxt;
+                }
+            }
+
+            if (row < R)
+            {
+                const int j_base = hw * 8;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    sh.p2_red[warp][row][j_base + i] = acc[i];
+            }
+            __syncthreads();
+
+            if (tid < R * 16)
+            {
+                const int r = tid >> 4;
+                const int jo = tid & 15;
+                if (j0 + jo < M)
+                {
+                    const float sum = sh.p2_red[0][r][jo] + sh.p2_red[1][r][jo] + sh.p2_red[2][r][jo] + sh.p2_red[3][r][jo]
+                                    + sh.p2_red[4][r][jo] + sh.p2_red[5][r][jo] + sh.p2_red[6][r][jo] + sh.p2_red[7][r][jo];
+                    float* dst = (kh == 0) ? dots : dots_split;
+                    dst[((size_t) r * (M + 1) + j0 + jo) * H + h] = sum;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    gr_grid_barrier(gridDim.x, barrier);
+
+    // -------------------------------------------------------------------------
+    // Phase 3: 16-col/WG (128 tiles @ D=2048 -> 1 single wave @ 192 WGs),
+    //          2 K-halves x 4 streams/WG, exact FP16 t_sh + direct coalesced
+    //          FP16 WMMA with 4-deep upt_pk prefetch overlapped with t_sh SiLU
+    // -------------------------------------------------------------------------
+    const int n_col16 = D >> 4;
+    if (blockIdx.x >= n_col16) return;
+
+    const int n_k16_up = LR >> 4;
+    const int lr_stride = LR + 8;          // +16B (+4 banks) -> zero bank conflicts
+    const size_t up_tile_stride_i4 = (size_t) n_k16_up * 32;
+
+    const int kh = warp >> 2;              // 0 or 1 (K-half)
+    const int h  = warp & 3;               // 0..3   (stream)
+    const int k16_half  = (n_k16_up + 1) >> 1;
+    const int k16_start = kh * k16_half;
+    const int k16_end   = (kh == 0) ? k16_half : n_k16_up;
+    const int k16_span  = k16_end - k16_start;
+    const bool has_k4   = (k16_span >= 4);
+    const bool fast_k8  = (k16_span == 8);
+    const bool fast_k4  = (k16_span == 4);
+
+    // Issue first 4 int4 upt_pk loads BEFORE computing t_sh so DRAM latency overlaps.
+    const int4* u_base = (const int4*) upt_pk + ((size_t) h * n_col16 + blockIdx.x) * up_tile_stride_i4;
+    int4 u0, u1, u2, u3;
+    if (has_k4)
+    {
+        const int4* u_p = u_base + (size_t) k16_start * 32 + lane;
+        u0 = u_p[0];
+        u1 = u_p[32];
+        u2 = u_p[64];
+        u3 = u_p[96];
+    }
+    else
+    {
+        u0 = (k16_start + 0 < k16_end) ? u_base[(size_t) (k16_start + 0) * 32 + lane] : make_int4(0, 0, 0, 0);
+        u1 = (k16_start + 1 < k16_end) ? u_base[(size_t) (k16_start + 1) * 32 + lane] : make_int4(0, 0, 0, 0);
+        u2 = (k16_start + 2 < k16_end) ? u_base[(size_t) (k16_start + 2) * 32 + lane] : make_int4(0, 0, 0, 0);
+        u3 = (k16_start + 3 < k16_end) ? u_base[(size_t) (k16_start + 3) * 32 + lane] : make_int4(0, 0, 0, 0);
+    }
+
+    const float4* dots4 = (const float4*) dots;
+    const float4* dots_split4 = do_ksplit ? (const float4*) dots_split : nullptr;
+    auto load_dot_mean = [&](int r, int i) -> float {
+        const size_t idx = (size_t) r * (M + 1) + i;
+        float4 d4 = dots4[idx];
+        if (dots_split4)
+        {
+            const float4 ds = dots_split4[idx];
+            d4.x += ds.x; d4.y += ds.y; d4.z += ds.z; d4.w += ds.w;
+        }
+        return (d4.x + d4.y + d4.z + d4.w) * 0.25f;
+    };
+
+    half* t_sh_h = (half*) sh.p3.t_sh;
+    for (int idx = tid; idx < R * LR; idx += 256)
+    {
+        const int r = idx / LR;
+        const int i = idx - r * LR;
+        const float v = load_dot_mean(r, i);
+        t_sh_h[(size_t) r * lr_stride + i] = __float2half_rn(v * sigmoidf_(v));
+    }
+    if (post && blockIdx.x == 0 && tid < R * H)
+    {
+        const int r = tid >> 2;
+        const int hh = tid & 3;
+        const float v = load_dot_mean(r, LR + hh);
+        post[tid] = 2.0f * sigmoidf_(v);
+    }
+    __syncthreads();
+
+    const _Float16* t_row = (row < R) ? (sh.p3.t_sh + (size_t) row * lr_stride + k0_lane) : nullptr;
+
+    for (int col16 = blockIdx.x; col16 < n_col16; col16 += gridDim.x)
+    {
+        if (col16 > blockIdx.x)
+        {
+            u_base = (const int4*) upt_pk + ((size_t) h * n_col16 + col16) * up_tile_stride_i4;
+            if (has_k4)
+            {
+                const int4* u_p = u_base + (size_t) k16_start * 32 + lane;
+                u0 = u_p[0];
+                u1 = u_p[32];
+                u2 = u_p[64];
+                u3 = u_p[96];
+            }
+            else
+            {
+                u0 = (k16_start + 0 < k16_end) ? u_base[(size_t) (k16_start + 0) * 32 + lane] : make_int4(0, 0, 0, 0);
+                u1 = (k16_start + 1 < k16_end) ? u_base[(size_t) (k16_start + 1) * 32 + lane] : make_int4(0, 0, 0, 0);
+                u2 = (k16_start + 2 < k16_end) ? u_base[(size_t) (k16_start + 2) * 32 + lane] : make_int4(0, 0, 0, 0);
+                u3 = (k16_start + 3 < k16_end) ? u_base[(size_t) (k16_start + 3) * 32 + lane] : make_int4(0, 0, 0, 0);
+            }
+        }
+
+        gr_float8_t g_acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+        auto run_up_step = [&](int k16_val, int4 u_val) {
+            const gr_half8_t a_v = t_row ? *(const gr_half8_t*) (t_row + ((size_t) k16_val << 4)) : zero_h8;
+            gr_half8_t b_v;
+            __builtin_memcpy(&b_v, &u_val, sizeof(b_v));
+            g_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b_v, a_v, g_acc);
+        };
+
+        if (fast_k8)
+        {
+            const int4* u_p2 = u_base + (size_t) (k16_start + 4) * 32 + lane;
+            const int4 u4 = u_p2[0];
+            const int4 u5 = u_p2[32];
+            const int4 u6 = u_p2[64];
+            const int4 u7 = u_p2[96];
+            run_up_step(k16_start + 0, u0);
+            run_up_step(k16_start + 1, u1);
+            run_up_step(k16_start + 2, u2);
+            run_up_step(k16_start + 3, u3);
+            run_up_step(k16_start + 4, u4);
+            run_up_step(k16_start + 5, u5);
+            run_up_step(k16_start + 6, u6);
+            run_up_step(k16_start + 7, u7);
+        }
+        else if (fast_k4)
+        {
+            run_up_step(k16_start + 0, u0);
+            run_up_step(k16_start + 1, u1);
+            run_up_step(k16_start + 2, u2);
+            run_up_step(k16_start + 3, u3);
+        }
+        else
+        {
+            for (int k16 = k16_start; k16 < k16_end; ++k16)
+            {
+                const int4 u_nxt = (k16 + 4 < k16_end) ? u_base[(size_t) (k16 + 4) * 32 + lane] : make_int4(0, 0, 0, 0);
+                run_up_step(k16, u0);
+                u0 = u1;
+                u1 = u2;
+                u2 = u3;
+                u3 = u_nxt;
+            }
+        }
+
+        if (kh == 1 && row < R)
+        {
+            float* o_dst = sh.p3.o[h][row] + k0_lane;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i)
+                o_dst[i] = g_acc[i];
+        }
+        __syncthreads();
+
+        if (kh == 0 && row < R)
+        {
+            const int col0 = col16 << 4;
+            const gr_half8_t nh = *(const gr_half8_t*) (normed_h + ((size_t) row * H + h) * D + col0 + k0_lane);
+            float* o_dst = sh.p3.o[h][row] + k0_lane;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i)
+            {
+                const float g_sum = g_acc[i] + o_dst[i];
+                o_dst[i] = sigmoidf_(g_sum) * (float) nh[i];
+            }
+        }
+        __syncthreads();
+
+        if (tid < R * 8)
+        {
+            const int r = tid >> 3;
+            const int col_pair = tid & 7;
+            const int c0 = col_pair << 1;
+            const float v0 = (sh.p3.o[0][r][c0] + sh.p3.o[1][r][c0]
+                            + sh.p3.o[2][r][c0] + sh.p3.o[3][r][c0]) * 0.25f;
+            const float v1 = (sh.p3.o[0][r][c0 + 1] + sh.p3.o[1][r][c0 + 1]
+                            + sh.p3.o[2][r][c0 + 1] + sh.p3.o[3][r][c0 + 1]) * 0.25f;
+            const size_t pair_idx = (((size_t) r * D + (col16 << 4)) >> 1) + col_pair;
+            if constexpr (HALF_OUT)
+                ((half2*) mixed)[pair_idx] = __floats2half2_rn(v0, v1);
+            else
+                ((float2*) mixed)[pair_idx] = make_float2(v0, v1);
+        }
+        if (col16 + gridDim.x < n_col16)
+            __syncthreads();
+    }
+#endif
+}
+
+static inline bool gr_rocm_fp16_pk_enabled()
+{
+    const char* e = std::getenv("EXL3_GR_ROCM_FP16_PK");
+    return !(e && e[0] == '0');
+}
+
+static inline bool gr_mix_fused_fp16_pk_rocm_try
+(
+    int device,
+    float* s_p,
+    const float* ws_p,
+    const half* fn_pk_p,
+    const half* up_pk_p,
+    const half* w_p,
+    const void* yp_p,
+    const float* pp_p,
+    bool yp_half,
+    bool fold_fast,
+    float* dots_p,
+    float* dots_split_p,
+    float* post_p,
+    void* mix_p,
+    bool hout,
+    int M,
+    int n_full,
+    int D,
+    int LR,
+    int R,
+    float rms_eps,
+    half* norm_p,
+    int* barrier_p,
+    cudaStream_t stream
+)
+{
+    if (!gr_rocm_fp16_pk_enabled()) return false;
+    if (R < 2 || R > 16 || D < 64 || (D & 63) != 0 || LR < 16 || (LR & 15) != 0) return false;
+    if ((size_t) R * (LR + 8) > 4224) return false;
+    if (n_full <= 0 || fn_pk_p == nullptr || up_pk_p == nullptr) return false;
+
+    const uintptr_t align_mask = (uintptr_t) s_p | (uintptr_t) ws_p | (uintptr_t) fn_pk_p
+                               | (uintptr_t) up_pk_p | (uintptr_t) w_p | (uintptr_t) yp_p
+                               | (uintptr_t) dots_p | (uintptr_t) dots_split_p | (uintptr_t) mix_p
+                               | (uintptr_t) norm_p;
+    if (align_mask & 15) return false;
+
+    int num_cus = 0;
+    if (!gr_rocm_fused_device_info(device, &num_cus)) return false;
+    const int base_grid = (num_cus / 4) * 4;
+    if (base_grid < 4) return false;
+
+    const int norm_mode = fold_fast ? (yp_half ? 2 : 3) : (ws_p ? 1 : 0);
+
+    auto try_launch = [&](auto half_tag, int slot) -> bool
+    {
+        constexpr bool H_OUT = decltype(half_tag)::value;
+        const int max_blocks = gr_rocm_fused_kernel_max_blocks(device, slot, (const void*) &gr_mix_fused_fp16_pk_rocm_kernel<H_OUT>);
+        if (max_blocks < 1) return false;
+        const int blocks_per_cu = std::min(max_blocks, 3);
+        const int grid_g = base_grid * blocks_per_cu;
+        gr_mix_fused_fp16_pk_rocm_kernel<H_OUT><<<grid_g, 256, 0, stream>>>
+            (s_p, ws_p, fn_pk_p, up_pk_p, w_p, yp_p, pp_p,
+             norm_p, dots_p, dots_split_p, post_p, mix_p, barrier_p,
+             M, n_full, D, LR, R, rms_eps, norm_mode);
+        cuda_check(cudaPeekAtLastError());
+        return true;
+    };
+
+    return hout ? try_launch(std::true_type{}, 4)
+                : try_launch(std::false_type{}, 5);
 }
